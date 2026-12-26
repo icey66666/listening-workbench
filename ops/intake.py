@@ -1,6 +1,11 @@
-"""Descriptor-based reads of private Linux files with a single named ACL recipient."""
+"""Freeze one private application into a trusted operator-owned parent directory.
 
-from contextlib import contextmanager
+No project code is imported. The caller must use the trusted project loader to
+validate question semantics and media on the frozen copy before activation.
+"""
+
+from contextlib import contextmanager, nullcontext
+import ctypes
 import errno
 import hashlib
 import io
@@ -8,9 +13,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import tempfile
+import wave
 
 LIMIT = 64 << 20
 FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -20,6 +27,10 @@ TRAVERSE = getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW | os.O_DIRECTORY
 
 class IntakeError(ValueError):
     """Only constant diagnostics are safe to surface outside the drop directory."""
+
+
+class UnconfirmedCopy(IntakeError):
+    """A renamed scratch copy may exist, but was never approved for use."""
 
 
 class MissingRequest(IntakeError):
@@ -33,6 +44,7 @@ def require(condition):
 
 def parts(relative):
     require(isinstance(relative, str) and "\\" not in relative and "\x00" not in relative)
+    require(all(ord(c) >= 32 and ord(c) != 127 for c in relative))
     relative.encode("utf-8")  # Reject escaped surrogate spellings of a filename.
     items = relative.split("/")
     require(len(items) <= 16 and all(i not in ("", ".", "..") for i in items))
@@ -53,7 +65,7 @@ def reader(node, info, *, default=False):
     _, (_, perm, uid), group, mask, other = entries
     expected = 5 if stat.S_ISDIR(info.st_mode) else 4
     require(group[1] == other[1] == 0 and mask[1] == expected and perm in (expected, 5))
-    require(uid != info.st_uid)
+    require(uid != info.st_uid and uid < 2**32 - 1)
     return uid
 
 
@@ -76,7 +88,13 @@ def directory(parent, names, uid):
             child = os.open(name, TRAVERSE if ancestor else FLAGS | os.O_DIRECTORY, dir_fd=fd)
             os.close(fd)
             fd = child
-            if not ancestor:
+            if ancestor:
+                st = os.fstat(fd)
+                require(
+                    st.st_uid in (0, uid, os.getuid())
+                    and (not st.st_mode & 0o022 or (st.st_uid == 0 and st.st_mode & stat.S_ISVTX))
+                )
+            else:
                 owner(fd, uid, inbox=parent is None)
         yield fd
     finally:
@@ -92,19 +110,241 @@ def stable(before, after):
     )
 
 
-def read(parent, name, uid, limit):
+def read(parent, name, uid, limit, *, application=False):
     require(parts(name) == [name])
-    with os.fdopen(os.open(name, FLAGS, dir_fd=parent), "rb") as source:
-        info = os.fstat(source.fileno())
-        owner(source.fileno(), uid)
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit)
-        data = source.read(info.st_size + 1)
-        require(len(data) == info.st_size and stable(info, os.fstat(source.fileno())))
-        require(stable(info, os.stat(name, dir_fd=parent, follow_symlinks=False)))
-        return data
+    try:
+        handle = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    except FileNotFoundError:
+        if application:
+            raise MissingRequest("Private application pending") from None
+        raise
+    try:
+        initial = os.fstat(handle)
+        if stat.S_ISLNK(initial.st_mode):
+            raise OSError(errno.ELOOP, "Symbolic link")
+        require(stat.S_ISREG(initial.st_mode) and initial.st_uid == uid)
+        with os.fdopen(os.open(f"/proc/self/fd/{handle}", os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+            info = os.fstat(source.fileno())
+            require(stable(initial, info))
+            owner(source.fileno(), uid)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit)
+            data = source.read(info.st_size + 1)
+            require(len(data) == info.st_size and stable(info, os.fstat(source.fileno())))
+            require(stable(info, os.stat(name, dir_fd=parent, follow_symlinks=False)))
+            return data
+    finally:
+        os.close(handle)
 
 
 def unique(pairs):
     obj = dict(pairs)
     require(len(obj) == len(pairs))
     return obj
+
+
+def request(fd, uid, project, pr, head):
+    require(type(pr) is int and pr > 0 and re.fullmatch("[a-f0-9]{40}", head))
+    require(re.fullmatch("[a-z0-9][a-z0-9_-]{0,79}", project))
+    data = read(fd, f"PR-{pr}-{head}.json", uid, 8192, application=True)
+    obj = json.loads(data.decode(), object_pairs_hook=unique)
+    require(
+        isinstance(obj, dict)
+        and obj.keys() - {"replace_version"}
+        == {"project", "pr", "head", "data", "version", "count", "digest"}
+    )
+    require(type(obj["pr"]) is int and (obj["project"], obj["pr"], obj["head"]) == (project, pr, head))
+    require(type(obj["count"]) is int and 1 <= obj["count"] <= 10000)
+    for key in ("version", "replace_version"):
+        if key in obj:
+            require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", obj[key]))
+            require(obj[key] not in {"prototype", "constructor", "tie"})
+    require(obj.get("replace_version") != obj["version"])
+    require(re.fullmatch("[a-f0-9]{64}", obj["digest"]))
+    return obj
+
+
+def check_layout(data):
+    """Check declared word size before wave rounds it up to a byte width."""
+    require(data[:4] == b"RIFF" and data[8:12] == b"WAVE")
+    end = 8 + struct.unpack_from("<I", data, 4)[0]
+    require(12 <= end <= len(data))
+    offset, frame_size = 12, 0
+    for _ in range(1024):
+        require(offset + 8 <= end)
+        name, length = struct.unpack_from("<4sI", data, offset)
+        offset += 8
+        require(offset + length <= end)
+        if name == b"fmt ":
+            require(frame_size == 0 and length >= 16)
+            tag, channels, rate, bps, frame_size, bits = struct.unpack_from("<HHIIHH", data, offset)
+            require(tag in (1, 65534) and bits == 16 and channels in (1, 2))
+            require(frame_size == channels * 2 and bps == rate * frame_size)
+            if tag == 65534:
+                require(length >= 40)
+                extra, valid_bits = struct.unpack_from("<HH", data, offset + 16)
+                require(22 <= extra <= length - 18 and valid_bits == 16)
+        elif name == b"data":
+            require(frame_size and length > 0 and length % frame_size == 0)
+            return
+        offset += length + length % 2
+    raise IntakeError("Missing sound data")
+
+
+def write_copy(path, data):
+    with path.open("xb") as stream:
+        require(stream.write(data) == len(data))
+        stream.flush()
+        # Linux reports asynchronous write errors on the original description.
+        os.fsync(stream.fileno())
+
+
+def copy_set(fd, uid, target, obj, budget):
+    data = read(fd, "manifest.jsonl", uid, min(LIMIT, budget))
+    write_copy(target / "manifest.jsonl", data)
+    digest = hashlib.sha256(data)
+    available = budget - len(data)
+    folders_used, questions = set(), set()
+    count = references = playback_bytes = 0
+    seen = {}
+    for line in io.BytesIO(data):
+        if not line.strip():
+            continue
+        count += 1
+        require(count <= obj["count"] and len(line) <= 1 << 20)
+        item = json.loads(line.decode(), object_pairs_hook=unique)
+        question = item["id"]
+        require(isinstance(question, str) and question and question not in questions)
+        questions.add(question)
+        tracks = item["tracks"]
+        require(isinstance(tracks, list) and 1 <= len(tracks) <= 64)
+        references += len(tracks)
+        require(references <= 20000)
+        for track in tracks:
+            path = track["path"]
+            if path not in seen:
+                *folders, filename = parts(path)
+                folders_used.update(tuple(folders[:n]) for n in range(1, len(folders) + 1))
+                require(len(folders_used) <= 2048)
+                with directory(fd, folders, uid) if folders else nullcontext(fd) as parent:
+                    wav = read(parent, filename, uid, min(LIMIT, available))
+                # Match the service's PCM contract. Do not parse untrusted metadata
+                # in an external decoder. Refuse a short payload even with a valid digest.
+                check_layout(wav)
+                with wave.open(io.BytesIO(wav), "rb") as stream:
+                    n = stream.getnframes()
+                    channels = stream.getnchannels()
+                    require(channels in (1, 2) and stream.getsampwidth() == 2)
+                    require(8000 <= stream.getframerate() <= 192000 and 0 < 2 * channels * n <= len(wav))
+                    require(len(stream.readframes(n)) == 2 * n * channels)
+                output = target / path
+                output.parent.mkdir(parents=True, exist_ok=True)
+                write_copy(output, wav)
+                available -= len(wav)
+                seen[path] = hashlib.sha256(wav).hexdigest(), len(wav)
+            checksum, size = seen[path]
+            digest.update(checksum.encode("ascii"))
+            playback_bytes += size
+            require(playback_bytes <= 4 * budget)
+    require(count == obj["count"] and digest.hexdigest() == obj["digest"])
+
+
+def exclusive_move(source, destination):
+    # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE). Never fall back to
+    # overwriting a competing directory if the filesystem lacks this call.
+    for path in (source, destination):
+        require(b"\x00" not in os.fsencode(path))
+    move = ctypes.CDLL(None, use_errno=True).renameat2
+    move.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    require(move(-100, os.fsencode(source), -100, os.fsencode(destination), 1) == 0)
+
+
+def sync_directory(fd):
+    os.fsync(fd)
+
+
+def sync_copy(root):
+    def failed(exc):
+        raise exc
+
+    for _, _, _, folder in os.fwalk(root, topdown=False, onerror=failed):
+        os.fsync(folder)
+
+
+def capacity(parent, budget):
+    # The trusted caller serializes reservations. Budget for worst-case block
+    # rounding, directory metadata and a separate free-inode margin.
+    disk = os.statvfs(parent)
+    require(disk.f_favail >= 24000)
+    require(disk.f_bavail * disk.f_frsize > budget + 48000 * max(4096, disk.f_frsize))
+
+
+def freeze(*, inbox, owner_uid, project, pr, head, destination, max_bytes):
+    """Copy only referenced WAV files. No writable link to the sender survives."""
+    committed = False
+    try:
+        require(type(owner_uid) is int and owner_uid >= 0 and type(max_bytes) is int and max_bytes > 0)
+        require(b"\x00" not in os.fsencode(destination))
+        target = Path(destination)
+        require(target.is_absolute() and target.name not in ("", ".."))
+        root = os.fspath(inbox)
+        require(root.startswith("/"))
+        # opened rejects symlinks, foreign owners, writable ancestors (except
+        # root sticky directories), and non-private target parents.
+        from ops.retention import opened
+
+        with opened(target.parent, receiving=True) as parent:
+            pinned = Path(f"/proc/self/fd/{parent}")
+            require(os.path.samestat(os.fstat(parent), pinned.stat()))
+            anchored = pinned / target.name
+            require(not os.path.lexists(anchored))
+            capacity(pinned, max_bytes)
+            stage = Path(tempfile.mkdtemp(prefix=".wb-upload-", dir=pinned))
+            try:
+                with directory(None, parts(root[1:]), owner_uid) as base:
+                    obj = request(base, owner_uid, project, pr, head)
+                    with directory(base, parts(obj["data"]), owner_uid) as fd:
+                        copy_set(fd, owner_uid, stage, obj, max_bytes)
+                result = dict(
+                    root=str(target),
+                    **{
+                        k: v for k, v in obj.items() if k in ("version", "replace_version", "count", "digest")
+                    },
+                )
+                sync_copy(stage)
+                # All descriptors have closed. Moving the entire directory is the
+                # commit point. No post-commit cleanup or second rename is needed.
+                original = stage.lstat()
+                exclusive_move(stage, anchored)
+                committed = True
+            except BaseException:
+                if stage.exists():
+                    shutil.rmtree(stage)
+                raise
+            try:
+                sync_directory(parent)
+                with opened(target.parent, receiving=True) as again:
+                    require(os.path.samestat(os.fstat(parent), os.fstat(again)))
+                    require(
+                        os.path.samestat(original, os.stat(target.name, dir_fd=again, follow_symlinks=False))
+                    )
+            except (OSError, ValueError):
+                raise UnconfirmedCopy("Unconfirmed private copy. Verify offline before retry.") from None
+            return result
+    except IntakeError:
+        raise
+    except (
+        AttributeError,
+        KeyError,
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RuntimeError,
+        wave.Error,
+        EOFError,
+        ZeroDivisionError,
+        struct.error,
+    ):
+        if committed:
+            raise UnconfirmedCopy("Unconfirmed private copy. Verify offline before retry.") from None
+        raise IntakeError("Unreadable or malformed private application") from None
