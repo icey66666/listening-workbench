@@ -132,7 +132,7 @@ def proof(digest, manifest, hashes):
     return hashlib.sha256(digest.encode() + manifest + "".join(hashes).encode()).hexdigest()
 
 
-def load_project(code, slug, binding):
+def load_project(code, slug, binding, *, provisional=False):
     check(SLUG.fullmatch(slug), "项目名无效")
     check(
         isinstance(binding, dict)
@@ -149,6 +149,14 @@ def load_project(code, slug, binding):
         isinstance(binding.get("root"), str) and Path(binding["root"]).is_absolute(),
         "请提供数据目录的绝对路径",
     )
+    if "receipt" in binding or "expected_fingerprint" in binding:
+        check(
+            "roles" in binding
+            and isinstance(binding.get("receipt"), str)
+            and re.fullmatch(r"[1-9][0-9]*-[a-f0-9]{40}-[a-f0-9]{40}[.]json", binding["receipt"])
+            and (provisional or "expected_fingerprint" in binding),
+            "自助项目缺少审核记录、权限或指纹",
+        )
     if "roles" in binding:
         roles = binding["roles"]
         check(
