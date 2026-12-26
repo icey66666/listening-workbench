@@ -271,7 +271,6 @@ def _submit(project, pr, inbox, data, version, replace_version, service, head, p
                 total += 1
                 require(count <= 10000 and total <= 20000, "申请上限为 10000 题及 20000 次音轨引用。")
                 path = track["path"]
-                require(path.lower().endswith(".wav"), "音轨文件扩展名必须为 .wav。")
                 if path not in hashes:
                     raw = read_private(root, path, service, stamps)
                     pcm(raw)
