@@ -87,6 +87,7 @@ def configured(settings):
     review = Path(settings["state"]) / "review.json"
     enabled = review.exists() and "publish" in load(review)
     check(settings.get("publisher", False) is enabled)
+    check(enabled or not ({"legacy_sha", "legacy_roles"} & settings.keys()))
     return enabled
 
 
@@ -133,7 +134,17 @@ def confirmed(record):
 def restricted(settings, snapshot, *, activating=False, release=None):
     """Only the manual audience is a live ceiling. Paths and versions come from the release."""
     if not configured(settings):
-        return snapshot
+        check(not any({"receipt", "roles", "expected_fingerprint"} & s.keys() for s in snapshot.values()))
+        if not snapshot:
+            return {}
+        manual = load(Path(settings["runtime"]) / "projects.json")
+        return {
+            k: v
+            for k, v in snapshot.items()
+            if k in manual
+            and set(scope(v, {})) <= set(scope(manual[k], {}))
+            and (not v.get("listener_visible") or manual[k].get("listener_visible"))
+        }
     state = private(settings["state"])
     cfg = load(state / "review.json")
     policy = cfg["publish"]
@@ -157,6 +168,7 @@ def restricted(settings, snapshot, *, activating=False, release=None):
                 proof["publication"]["spec"] == spec
                 and proof["publication"]["fingerprint"] == spec["expected_fingerprint"]
             )
+            # enabled controls new submissions only. Codes and roles control existing participation.
             rule = projects[slug]
             check(proof["uid"] == rule["author"])
             if activating:
@@ -166,8 +178,7 @@ def restricted(settings, snapshot, *, activating=False, release=None):
         else:
             if slug not in manual:
                 continue
-            if "roles" not in spec and (not release or release != settings.get("legacy_sha")):
-                continue  # Historical roles cannot be inferred from current credentials.
+            check("roles" in spec or (release and release == settings.get("legacy_sha")))
             outside(spec, vault)
             rule = manual[slug]
             frozen = scope(spec, settings.get("legacy_roles"))
@@ -381,8 +392,10 @@ def compose(settings, git, current, sha, release):
     for slug, spec in previous.items():
         if slug in projects:
             manual[slug] = spec
-        else:
+        elif "receipt" not in spec:
             outside(spec, vault)
+        else:
+            check(slug not in manual)
     for slug in projects:
         check(SLUG.fullmatch(slug))
         directory = "evaluations/" + slug + "/"

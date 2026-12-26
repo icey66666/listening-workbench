@@ -84,7 +84,8 @@ class OwnerTest(unittest.TestCase):
                 self.manage("init", vault=str(self.vault), confirm_current_roles=value)
         self.initialize()
         cfg = owner.load(self.state / "deploy.json")
-        self.assertEqual(owner.publishing.check_snapshot(cfg, self.state / historical.stem), {})
+        with self.assertRaises(ValueError):
+            owner.publishing.check_snapshot(cfg, self.state / historical.stem)
 
     def test_roles_frozen_for_pre_migration_rollback(self):
         self.initialize()

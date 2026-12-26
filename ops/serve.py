@@ -62,7 +62,7 @@ def main():
 
     with ExitStack() as stack:
         effective = {}
-        if not options.stage and managed and release.name != "legacy":
+        if not options.stage and release.name != "legacy":
             # A previous release might grant a now-revoked role. Always narrow
             # the effective view at process startup without rewriting history.
             snapshot = publishing.load(binding)
@@ -73,7 +73,8 @@ def main():
                 tmp.flush()
                 os.environ["WORKBENCH_BINDINGS"] = tmp.name
         app = create_app(runtime_dir=runtime)
-        legacy_guard(app, cfg, effective)
+        if managed:
+            legacy_guard(app, cfg, effective)
     if Path(app.extensions["workbench_runtime"]) != runtime:
         raise RuntimeError("Incorrect serving runtime")
     if release.name == "legacy":
