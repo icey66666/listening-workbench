@@ -12,7 +12,7 @@ import sys
 from contextlib import closing
 
 from ops import intake
-from ops.retention import claim, prune, records, check_capacity as reserve, directory as private
+from ops.retention import claim, records, check_capacity as reserve, directory as private
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 SHA = re.compile("[a-f0-9]{40}")

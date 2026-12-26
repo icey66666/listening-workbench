@@ -554,8 +554,6 @@ def main():
             return
         active = configuration(args.config)
         gate.need(active["state"] == cfg["state"], "Review directory changed while taking lock")
-        if active.get("publish"):
-            publishing.prune(active)
         run_once(active)
 
 

@@ -188,30 +188,3 @@ def claim(root):
     # alone must never grant us permission to remove someone else's files.
     directory(root)
     os.setxattr(root, MARK, marker(root), os.XATTR_CREATE, follow_symlinks=False)
-
-
-def owned(root):
-    try:
-        return os.getxattr(root, MARK, follow_symlinks=False) == marker(root)
-    except OSError:
-        return False
-
-
-def prune(cfg):
-    if not cfg.get("publish") or not shutil.rmtree.avoids_symlink_attacks:
-        return
-    try:
-        # Freeze the snapshot list while making deletion decisions. Never delay a release.
-        state = directory(cfg["state"])
-        with (state.parent / "deploy.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            now = time.time()
-            due = [root for root, deadline in inventory(cfg) if now > deadline and owned(root)]
-            for root in due:
-                if PACK.fullmatch(root.name):
-                    require(stat.S_ISREG((root / "manifest.jsonl").lstat().st_mode))
-                size(directory(cfg["publish"]["vault"]), root)
-            for root in due:
-                shutil.rmtree(root)
-    except ERRORS:
-        return

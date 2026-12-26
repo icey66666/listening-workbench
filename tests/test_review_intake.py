@@ -67,29 +67,6 @@ class ReviewIntakeTests(unittest.TestCase):
             for method, _, body in self.local.events
         ]
 
-    def test_prune_runs_under_review_lock_only_when_publishing_is_enabled(self):
-        events = []
-
-        def prune(cfg):
-            with (cfg["state"] / "lock").open("a") as other:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            events.append("prune")
-
-        with (
-            patch.object(sys, "argv", ["review", "--config", str(self.local.config)]),
-            patch.dict(os.environ),
-            patch.object(os, "umask"),
-            patch.object(review.publishing, "prune", side_effect=prune),
-            patch.object(review, "run_once", side_effect=lambda cfg: events.append("run")),
-        ):
-            review.main()
-            config = json.loads(self.local.config.read_text())
-            config["publish"] = self.cfg["publish"]
-            self.local.config.write_text(json.dumps(config))
-            review.main()
-        self.assertEqual(events, ["run", "prune", "run"])
-
     def test_two_independent_prompts_and_two_matching_reports(self):
         first, second = [call.args[0] for call in self.local.codex.call_args_list]
         self.assertIn(review.gate.LENSES["primary"], first)
