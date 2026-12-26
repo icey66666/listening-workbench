@@ -72,6 +72,7 @@ class LocalReviewTests(unittest.TestCase):
             return {
                 "check_runs": [
                     {
+                        "id": 90,
                         "name": "workbench-ci",
                         "app": {"slug": "github-actions"},
                         "head_sha": HEAD,
@@ -87,7 +88,7 @@ class LocalReviewTests(unittest.TestCase):
                 "actor": {"login": "owner"},
                 "head_sha": HEAD if ci else BASE,
                 "path": ".github/workflows/" + ("ci" if ci else "review") + ".yml",
-                "display_title": ("CI" if ci else "Review") + f" {BASE}..{HEAD}",
+                "display_title": ("CI" if ci else "Review") + f" PR-12 {BASE}..{HEAD}",
                 "status": "completed",
                 "conclusion": "success",
             }
@@ -118,6 +119,96 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(self.codex.call_count, 2)
         self.assertIn("secondary", self.events[0][2]["inputs"])
         self.assertEqual(len(self.events), 1)
+
+    def test_other_pr_same_head_is_neither_authorization_nor_veto(self):
+        def duplicate(repo, path, method="GET", payload=None):
+            if path.startswith("/pulls?"):
+                return [dict(PR, number=13, user={"id": 456}, draft=True), PR]
+            if path == "/actions/runs/3":
+                data = self.reply(repo, "/actions/runs/2")
+                data["display_title"] = f"CI PR-13 {BASE}..{HEAD}"
+                return data
+            data = self.reply(repo, path, method, payload)
+            if "/check-runs?" in path:
+                run = data["check_runs"][0]
+                data["check_runs"].append(
+                    dict(run, id=91, details_url=run["details_url"].replace("/2/", "/3/"))
+                )
+            return data
+
+        self.api.side_effect = duplicate
+        review.run_once(self.cfg)
+        review.run_once(self.cfg)
+        self.codex.assert_called_once()
+        self.assertEqual(self.events[0][2]["inputs"]["pr"], "12")
+        self.assertEqual(
+            [e[1] for e in self.events], ["/actions/workflows/review.yml/dispatches", "/pulls/12/merge"]
+        )
+
+    def test_old_green_ci_does_not_override_failed_rerun_with_lower_id(self):
+        def rerun(repo, path, method="GET", payload=None):
+            if path == "/actions/runs/3":
+                return dict(self.reply(repo, "/actions/runs/2"), conclusion="failure")
+            data = self.reply(repo, path, method, payload)
+            if "/check-runs?" in path:
+                run = data["check_runs"][0]
+                data["check_runs"].append(
+                    dict(
+                        run, id=89, details_url=run["details_url"].replace("/2/", "/3/"), conclusion="failure"
+                    )
+                )
+            return data
+
+        self.api.side_effect = rerun
+        review.run_once(self.cfg)
+        review.run_once(self.cfg)
+        self.assertEqual([e[0] for e in self.events], ["POST"])
+
+    def test_unverified_newer_check_blocks_fallback_to_past_success(self):
+        def incomplete(repo, path, method="GET", payload=None):
+            data = self.reply(repo, path, method, payload)
+            if "/check-runs?" in path:
+                run = data["check_runs"][0]
+                data["check_runs"].append(dict(run, id=91, details_url=None, conclusion=None))
+            return data
+
+        self.api.side_effect = incomplete
+        review.run_once(self.cfg)
+        review.run_once(self.cfg)
+        self.assertEqual([e[0] for e in self.events], ["POST"])
+
+    def test_close_during_pagination_defers_missed_pr_until_next_poll(self):
+        rows = [dict(PR, number=n, user={"id": 456}) for n in range(100, 200)] + [PR]
+
+        def paged(repo, path, method="GET", payload=None):
+            if path.startswith("/pulls?"):
+                if path.endswith("page=1"):
+                    first = rows[:100]
+                    if len(rows) == 101:
+                        rows.pop(1)
+                    return first
+                return rows[100:]
+            return self.reply(repo, path, method, payload)
+
+        self.api.side_effect = paged
+        review.run_once(self.cfg)
+        self.codex.assert_not_called()
+        self.assertFalse(self.events)
+        review.run_once(self.cfg)
+        self.codex.assert_called_once()
+        self.assertEqual([e[0] for e in self.events], ["POST"])
+
+    def test_same_sha_on_other_pr_cannot_merge(self):
+        def wrong_pr(repo, path, method="GET", payload=None):
+            data = self.reply(repo, path, method, payload)
+            if path == "/actions/runs/1":
+                data["display_title"] = f"Review PR-13 {BASE}..{HEAD}"
+            return data
+
+        self.api.side_effect = wrong_pr
+        review.run_once(self.cfg)
+        review.run_once(self.cfg)
+        self.assertEqual([e[0] for e in self.events], ["POST"])
 
     def test_no_retry_after_timeout(self):
         self.codex.side_effect = TimeoutError()

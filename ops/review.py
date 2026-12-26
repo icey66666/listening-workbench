@@ -69,6 +69,20 @@ def current(repo, pr):
     return fresh
 
 
+def open_pulls(repo):
+    """Discovery only. A concurrent close may defer a PR to the next tick.
+    Authorization never depends on the presence or absence of other PRs.
+    """
+    page = 1
+    while True:
+        batch = api(repo, f"/pulls?state=open&base=main&per_page=100&sort=created&direction=asc&page={page}")
+        gate.need(isinstance(batch, list) and len(batch) <= 100, "Invalid PR page")
+        yield from batch
+        if len(batch) < 100:
+            return
+        page += 1
+
+
 def read_patch(repo, number, base, head):
     with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         gate.git("init", "--quiet", "--initial-branch=main")
@@ -178,7 +192,7 @@ def review(cfg, pr, path):
         save(path, record)
 
 
-def run_passed(repo, url, name, event, base, head, sha):
+def run_result(repo, url, name, event, base, head, sha, number):
     match = re.fullmatch(
         r"https://github\.com/" + re.escape(repo) + r"/actions/runs/([0-9]+)(?:/job/[0-9]+)?", url or ""
     )
@@ -186,15 +200,23 @@ def run_passed(repo, url, name, event, base, head, sha):
         return False
     run = api(repo, "/actions/runs/" + match[1])
     title = "CI" if name == "ci" else "Review"
-    return (
+    if not (
         run["event"] == event
         and run["head_sha"] == sha
         and run["path"] == f".github/workflows/{name}.yml"
-        and run["display_title"] == f"{title} {base}..{head}"
-        and run["status"] == "completed"
-        and run["conclusion"] == "success"
         and (name == "ci" or run["actor"]["login"] == repo.split("/")[0])
+    ):
+        return False
+    # Only skip a positively identified check from a different pull request.
+    # An unrecognized check cannot justify falling back to a previous success.
+    identity = re.fullmatch(
+        rf"{title} PR-([1-9][0-9]*) ([0-9a-f]{{40}})\.\.{head}", run["display_title"] or ""
     )
+    if not identity:
+        return False
+    if identity[1] != str(number):
+        return None
+    return identity[2] == base and run["status"] == "completed" and run["conclusion"] == "success"
 
 
 def verified(repo, pr):
@@ -217,18 +239,30 @@ def verified(repo, pr):
         and review["state"] == "success"
         and review["creator"]["login"] == "github-actions[bot]"
         and review["description"] == f"1 review(s) passed against {base[:12]}"
-        and run_passed(repo, review["target_url"], "review", "workflow_dispatch", base, head, base)
+        and run_result(
+            repo, review["target_url"], "review", "workflow_dispatch", base, head, base, pr["number"]
+        )
     ):
         return False
-    results = api(repo, f"/commits/{head}/check-runs?check_name=workbench-ci&per_page=100")
-    runs = [r for r in results["check_runs"] if r["name"] == "workbench-ci"]
-    return (
-        len(runs) == 1
-        and runs[0]["app"]["slug"] == "github-actions"
-        and runs[0]["head_sha"] == head
-        and runs[0]["conclusion"] == "success"
-        and run_passed(repo, runs[0]["details_url"], "ci", "pull_request", base, head, head)
-    )
+    # Fork check runs can have an empty pull_requests array. The run name
+    # comes from trusted ci.yml for the single-project changes eligible here.
+    results = api(repo, f"/commits/{head}/check-runs?check_name=workbench-ci&filter=all&per_page=100")
+    if results.get("total_count", len(results["check_runs"])) != len(results["check_runs"]):
+        return False
+    # Every attempt for this PR must agree. IDs and response order are not clocks.
+    matched = False
+    for run in results["check_runs"]:
+        if run["name"] != "workbench-ci" or run["app"]["slug"] != "github-actions" or run["head_sha"] != head:
+            return False
+        passed = run_result(
+            repo, run.get("details_url"), "ci", "pull_request", base, head, head, pr["number"]
+        )
+        if passed is None:
+            continue
+        if not passed or run["conclusion"] != "success":
+            return False
+        matched = True
+    return matched
 
 
 def try_merge(cfg, pr, path, record):
@@ -264,7 +298,7 @@ def try_merge(cfg, pr, path, record):
 def run_once(cfg):
     repo = cfg["repo"]
     pending = []
-    for pr in api(repo, "/pulls?state=open&base=main&per_page=100"):
+    for pr in open_pulls(repo):
         if pr["draft"] or not cfg["authors"].get(str(pr["user"]["id"])):
             continue
         number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
