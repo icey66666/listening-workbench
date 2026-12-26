@@ -613,8 +613,6 @@ def main():
     os.environ.update(
         GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GH_PROMPT_DISABLED="1"
     )
-    if cfg.get("publish"):
-        publishing.prune(cfg)
     with (cfg["state"] / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

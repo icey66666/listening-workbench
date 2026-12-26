@@ -13,7 +13,7 @@ import subprocess
 import sys
 from contextlib import closing
 
-from ops import intake, retention
+from ops import intake
 from ops.retention import (
     RECORD,
     DAY,
@@ -92,7 +92,12 @@ def configured(settings):
 
 def outside(spec, vault):
     root = Path(spec["root"])
-    check(root.is_absolute() and root == root.resolve() and not root.is_relative_to(vault))
+    check(
+        root.is_absolute()
+        and root == root.resolve()
+        and not root.is_relative_to(vault)
+        and not vault.is_relative_to(root)
+    )
 
 
 def manual_rules(runtime, vault, projects, *, strict):
@@ -401,25 +406,3 @@ def compose(settings, git, current, sha, release):
         manual[slug] = spec
     restricted(settings, manual, activating=True)
     return manual
-
-
-def prune(cfg):
-    """Retire only marked operator temporaries while all writers are excluded."""
-    if not cfg.get("publish") or not shutil.rmtree.avoids_symlink_attacks:
-        return
-    try:
-        state = private(cfg["state"])
-        with (
-            retention.locked(state / "lock"),
-            retention.locked(state.parent / "deploy.lock"),
-            retention.locked(state.parent / "staging.lock"),
-            retention.opened(cfg["publish"]["vault"]) as fd,
-        ):
-            for root, st in retention.candidates(cfg).items():
-                check(
-                    retention.owned(root)
-                    and intake.stable(st, os.stat(root.name, dir_fd=fd, follow_symlinks=False))
-                )
-                shutil.rmtree(root.name, dir_fd=fd)
-    except retention.ERRORS:
-        return

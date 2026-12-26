@@ -337,13 +337,8 @@ class ReviewIntakeTests(unittest.TestCase):
         self.assertNotIn("merge_sha", result)
         self.assertNotIn("merge_confirmed", result)
 
-    def test_prune_runs_before_review_lock_only_when_enabled(self):
+    def test_poll_holds_review_lock_with_or_without_publication(self):
         events = []
-
-        def prune(cfg):
-            with (cfg["state"] / "lock").open("a") as other:
-                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            events.append("prune")
 
         def tick(cfg):
             with (cfg["state"] / "lock").open("a") as other:
@@ -355,7 +350,6 @@ class ReviewIntakeTests(unittest.TestCase):
             patch.object(sys, "argv", ["review", "--config", str(self.local.config)]),
             patch.dict(os.environ),
             patch.object(os, "umask"),
-            patch.object(review.publishing, "prune", side_effect=prune),
             patch.object(review, "run_once", side_effect=tick),
         ):
             review.main()
@@ -363,7 +357,7 @@ class ReviewIntakeTests(unittest.TestCase):
             settings["publish"] = self.cfg["publish"]
             self.local.config.write_text(json.dumps(settings))
             review.main()
-        self.assertEqual(events, ["run", "prune", "run"])
+        self.assertEqual(events, ["run", "run"])
 
     def test_changed_data_status_requires_new_owner_proof(self):
         self.recheck.side_effect = lambda *_: setattr(self, "ci_success", False)
