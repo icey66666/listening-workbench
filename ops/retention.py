@@ -95,7 +95,7 @@ def size(root, folder):
             total += size(root, path)
         else:
             require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
-            require(path == root / "manifest.jsonl" or path.suffix.lower() == ".wav")
+            require(path == root / "manifest.jsonl" or path.name.lower().endswith(".wav"))
             total += st.st_size
     return total
 

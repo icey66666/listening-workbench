@@ -55,19 +55,39 @@ def permissions(runtime, rule):
     return {key: rule[key] for key in ("codes", "roles", "listener_visible")}
 
 
-def check_snapshot(settings, release):
-    """Never restore a wider grant by switching to an older frozen binding."""
+def restricted(settings, snapshot):
+    """Intersect frozen scopes with current permissions, including after rollback."""
     if not settings.get("publisher"):
-        return
+        return snapshot
     state = private(settings["state"])
     policy = load(state / "review.json")["publish"]
     vault = private(policy["vault"])
-    snapshot = load(state / "bindings" / (release.name + ".json"))
+    effective = {}
     for slug, spec in snapshot.items():
-        if slug in policy["projects"] or Path(spec["root"]).parent == vault:
-            check(private(spec["root"]).parent == vault)
-            allowed = permissions(Path(settings["runtime"]), policy["projects"][slug])
-            check(all(spec[key] == value for key, value in allowed.items()))
+        if slug not in policy["projects"] and Path(spec["root"]).parent != vault:
+            effective[slug] = spec
+            continue
+        check(private(spec["root"]).parent == vault)
+        rule = policy["projects"].get(slug)
+        if rule is None:
+            continue
+        scope = permissions(Path(settings["runtime"]), rule)
+        roles = {k: r for k, r in scope["roles"].items() if k in spec["codes"] and spec["roles"].get(k) == r}
+        if roles:
+            effective[slug] = {
+                **spec,
+                "roles": roles,
+                "codes": list(roles),
+                "listener_visible": spec["listener_visible"] and scope["listener_visible"],
+            }
+    return effective
+
+
+def check_snapshot(settings, release):
+    if settings.get("publisher"):
+        state = private(settings["state"])
+        snapshot = load(state / "bindings" / (release.name + ".json"))
+        check(snapshot == restricted(settings, snapshot))
 
 
 def recheck(cfg, record):
@@ -84,7 +104,7 @@ def recheck(cfg, record):
     check(private(spec["root"]).parent == private(cfg["publish"]["vault"]))
     allowed = permissions(runtime, authorized(cfg, slug, record["uid"]))
     check(all(spec[key] == value for key, value in allowed.items()))
-    unused(runtime, slug, spec["version"])
+    check_version(runtime, slug, spec["version"])
 
 
 def authorized(cfg, slug, uid):
@@ -125,14 +145,16 @@ def project_files(record, directory, git):
     return git("rev-parse", head + "^{tree}").decode().strip()
 
 
-def unused(runtime, slug, version):
+def check_version(runtime, slug, version, *, replay=None, required=False):
     db = runtime / "workbench.sqlite3"
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        check(
-            not conn.execute(
-                "SELECT 1 FROM project_versions WHERE project=? AND version=?", (slug, version)
-            ).fetchone()
-        )
+        row = conn.execute(
+            "SELECT fingerprint FROM project_versions WHERE project=? AND version=?", (slug, version)
+        ).fetchone()
+        if row is None:
+            check(not required)
+        else:
+            check(replay is not None and row[0] == replay)
 
 
 def validate(trusted, pages, slug, spec, count):
@@ -195,7 +217,7 @@ def prepare(cfg, record, git):
             destination=path / "data",
             max_bytes=rule["max_bytes"],
         )
-        unused(runtime, slug, data["version"])
+        check_version(runtime, slug, data["version"])
         pages = path / "pages"
         pages.mkdir()
         with contextlib.chdir(pages):
@@ -270,11 +292,17 @@ def compose(settings, git, current, sha, release, read_pr):
         commit = git("log", "--first-parent", "--format=%H", current + ".." + sha, "--", directory)
         if not commit:
             continue
-        check(SHA.fullmatch(commit))
-        evidence = receipt(cfg, slug, commit, git, read_pr)
+        latest, *older = commit.splitlines()
+        check(all(SHA.fullmatch(c) for c in [latest, *older]))
+        # After rollback, allow crossing earlier versions only when the database
+        # confirms the exact frozen releases were already activated.
+        for prior in older:
+            proof = receipt(cfg, slug, prior, git, read_pr)
+            check_version(runtime, slug, proof["spec"]["version"], replay=proof["fingerprint"], required=True)
+        evidence = receipt(cfg, slug, latest, git, read_pr)
         spec = evidence["spec"]
         check(private(spec["root"]).parent == vault)
-        unused(runtime, slug, spec["version"])
+        check_version(runtime, slug, spec["version"], replay=evidence["fingerprint"])
         check(all(spec[key] == value for key, value in permissions(runtime, projects[slug]).items()))
         check(
             validate((state / "current").resolve(strict=True), release, slug, spec, evidence["count"])

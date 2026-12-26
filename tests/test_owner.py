@@ -21,7 +21,15 @@ class OwnerTest(unittest.TestCase):
         runtime = root / "runtime"
         for path in [self.state, runtime, self.vault, self.inbox, self.state / "review-state"]:
             path.mkdir(mode=0o700)
-        write(runtime / "projects.json", {"manual": {}})
+        release = self.state / "releases" / ("a" * 40)
+        release.mkdir(parents=True)
+        (self.state / "current").symlink_to(release)
+        self.snapshot = self.state / "bindings" / (release.name + ".json")
+        self.snapshot.parent.mkdir()
+        self.manual = runtime / "projects.json"
+        manual = {"manual": dict(root=str(root / "legacy"), codes=["a", "b"], version="v1")}
+        write(self.snapshot, manual)
+        write(self.manual, manual)
         write(
             runtime / "credentials.json",
             {
@@ -56,6 +64,50 @@ class OwnerTest(unittest.TestCase):
         with owner.locked(self.state):
             owner.manage(self.state, argparse.Namespace(command=command, **kwargs))
         return owner.load(self.config)
+
+    def test_empty_legacy_install_creates_private_mapping(self):
+        self.manual.unlink()
+        write(self.snapshot, {})
+        self.initialize()
+        self.assertEqual(owner.load(self.manual), {})
+        self.assertEqual(self.manual.stat().st_mode & 0o777, 0o600)
+        self.manage("grant", **self.args)
+
+    def test_missing_or_invalid_manual_data_never_replaces_live_projects(self):
+        original = self.snapshot.read_bytes()
+        self.manual.unlink()
+        with self.assertRaises(SystemExit):
+            self.initialize()
+        self.assertFalse(self.manual.exists())
+        for raw in (b"{}", b"[]", b"bad", b'{"manual": {}, "manual": {}}'):
+            self.manual.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaises((SystemExit, ValueError)):
+                self.initialize()
+            self.assertEqual(self.manual.read_bytes(), raw)
+            self.assertEqual(self.snapshot.read_bytes(), original)
+        for malformed in ([1], {"manual": {}}, {"manual": dict(root="relative", codes=["a"], version="v1")}):
+            write(self.manual, malformed)
+            write(self.snapshot, malformed)
+            with self.assertRaises(SystemExit):
+                self.initialize()
+        self.assertNotIn("publish", owner.load(self.config))
+        self.assertNotIn("publisher", owner.load(self.state / "deploy.json"))
+
+    def test_empty_mapping_does_not_overwrite_concurrent_writer(self):
+        self.manual.unlink()
+        valid = self.snapshot.read_bytes()
+        write(self.snapshot, {})
+        link = Path.hardlink_to
+
+        def concurrent_write(target, source):
+            if target == self.manual:
+                target.write_bytes(valid)
+            link(target, source)
+
+        with patch.object(Path, "hardlink_to", concurrent_write), self.assertRaises(FileExistsError):
+            self.initialize()
+        self.assertEqual(self.manual.read_bytes(), valid)
+        self.assertNotIn("publish", owner.load(self.config))
 
     def test_second_write_failure_rolls_back_and_allows_retry(self):
         deploy = self.state / "deploy.json"

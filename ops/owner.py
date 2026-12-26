@@ -37,7 +37,7 @@ def sync_directory(path):
         os.close(fd)
 
 
-def write(path, obj):
+def write(path, obj, *, create_only=False):
     stream = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8")
     temp = Path(stream.name)
     try:
@@ -46,29 +46,81 @@ def write(path, obj):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        temp.replace(path)
+        if create_only:
+            path.hardlink_to(temp)
+        else:
+            temp.replace(path)
         sync_directory(path.parent)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def manual_bindings(path):
+    message = "请核对原手工项目配置与线上绑定快照"
+    need(path.is_file() and not path.is_symlink(), message)
+    entries = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=intake.unique)
+    need(isinstance(entries, dict), message)
+    for slug, spec in entries.items():
+        need(publishing.SLUG.fullmatch(slug) and isinstance(spec, dict), message)
+        codes, version = spec.get("codes"), spec.get("version")
+        need(
+            spec.keys() <= {"root", "codes", "version", "listener_visible", "roles"}
+            and isinstance(spec.get("root"), str)
+            and Path(spec["root"]).is_absolute()
+            and isinstance(version, str)
+            and re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", version)
+            and version not in {"prototype", "constructor", "tie"}
+            and type(spec.get("listener_visible", False)) is bool
+            and isinstance(codes, list)
+            and codes
+            and all(isinstance(k, str) and k for k in codes)
+            and len(set(codes)) == len(codes),
+            message,
+        )
+        if "roles" in spec:
+            roles = spec["roles"]
+            need(
+                isinstance(roles, dict)
+                and roles.keys() == set(codes)
+                and all(v in ("developer", "annotator", "listener") for v in roles.values()),
+                message,
+            )
+    return entries
+
+
+def check_manual(state, runtime):
+    need(runtime.is_absolute() and runtime.is_dir(), "请核对运行目录")
+    current = (state / "current").resolve(strict=True).name
+    need(publishing.SHA.fullmatch(current), "请先核对当前发布版本")
+    snapshot = manual_bindings(state / "bindings" / (current + ".json"))
+    path = runtime / "projects.json"
+    if not os.path.lexists(path):
+        need(not snapshot, "当前站点有已绑定任务，请先恢复手工项目配置")
+        # Older sites with no projects omitted this file. Do not replace a racing writer.
+        write(path, {}, create_only=True)
+    need(manual_bindings(path) == snapshot, "手工项目配置与线上版本不同，请先核对待发布变更")
 
 
 def initialize(state, cfg, settings, publish):
     # Both services are locked. Preserve the original inode so rollback works even
     # on a full disk. The deployment switch is the commit point for both files.
     review, deploy, backup = state / "review.json", state / "deploy.json", state / INIT_BACKUP
-    if backup.exists():
+    retry = backup.exists()
+    if retry:
         old = load(backup)
         need(
             "publish" not in old and cfg in (old, old | {"publish": publish}),
             "上次初始化中断，请核对配置后用原参数重试",
         )
-        if settings.get("publisher") is True:
-            need("publish" in cfg, "请核对两份配置")
-            backup.unlink()
-            sync_directory(state)
-            return
     else:
         need("publish" not in cfg and not settings.get("publisher"), "请勿重复初始化")
+    check_manual(state, Path(settings["runtime"]))
+    if settings.get("publisher") is True:
+        need("publish" in cfg, "请核对两份配置")
+        backup.unlink()
+        sync_directory(state)
+        return
+    if not retry:
         backup.hardlink_to(review)
     try:
         sync_directory(state)

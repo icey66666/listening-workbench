@@ -215,7 +215,8 @@ def rehearse(config, cfg, release):
                 shutil.copyfile(runtime / name, temp / name)
         frozen = Path(cfg["state"]) / "bindings" / (release.name + ".json")
         if frozen.exists():
-            shutil.copyfile(frozen, temp / "projects.json")
+            effective = publishing.restricted(cfg, publishing.load(frozen))
+            (temp / "projects.json").write_text(json.dumps(effective), encoding="utf-8")
         if release.name == "legacy":
             (temp / "projects.json").unlink(missing_ok=True)
         credentials = json.loads((runtime / "credentials.json").read_text())
@@ -299,8 +300,9 @@ def switch(link, release):
     tmp.replace(link)
 
 
-def deploy(cfg, release):
-    publishing.check_snapshot(cfg, release)
+def deploy(cfg, release, *, rollback=False):
+    if not rollback:
+        publishing.check_snapshot(cfg, release)
     state = Path(cfg["state"])
     link = state / "current"
     previous = link.resolve(strict=True)
@@ -315,7 +317,7 @@ def deploy(cfg, release):
         healthy(cfg["port"], release.name)
     except BaseException:
         (state / "paused").touch()
-        publishing.check_snapshot(cfg, previous)
+        # The independent launcher intersects even old grants with the current authorization.
         switch(link, previous)
         run("systemctl", "--user", "restart", cfg["unit"])
         healthy(cfg["port"], previous.name)
@@ -351,11 +353,11 @@ def main():
         else:
             release = release_for(cfg, args.approve_core)
         if release:
-            if not args.stage_only:
+            if not args.stage_only and not args.rollback:
                 publishing.check_snapshot(cfg, release)
             rehearse(config, cfg, release)
             if not args.stage_only:
-                deploy(cfg, release)
+                deploy(cfg, release, rollback=args.rollback)
 
 
 if __name__ == "__main__":

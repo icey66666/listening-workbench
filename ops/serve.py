@@ -5,6 +5,13 @@ import json
 import os
 from pathlib import Path
 import sys
+from contextlib import ExitStack
+import tempfile
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ops import publishing
 
 
 def main():
@@ -28,7 +35,18 @@ def main():
     from server import create_app
     from waitress import serve
 
-    app = create_app(runtime_dir=runtime)
+    with ExitStack() as stack:
+        if not options.stage and cfg.get("publisher") and release.name != "legacy":
+            # A previous release might grant a now-revoked role. Always narrow
+            # the effective view at process startup without rewriting history.
+            snapshot = publishing.load(binding)
+            effective = publishing.restricted(cfg, snapshot)
+            if effective != snapshot:
+                tmp = stack.enter_context(tempfile.NamedTemporaryFile("w", dir=state))
+                json.dump(effective, tmp)
+                tmp.flush()
+                os.environ["WORKBENCH_BINDINGS"] = tmp.name
+        app = create_app(runtime_dir=runtime)
     if Path(app.extensions["workbench_runtime"]) != runtime:
         raise RuntimeError("Incorrect serving runtime")
     if release.name == "legacy":

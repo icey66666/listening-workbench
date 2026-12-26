@@ -276,7 +276,10 @@ def verified(repo, pr, *, reviews=1, retry_data=False):
 
 def data_status(repo, path, record, state, message):
     if record.get("data_status") != message:
-        # If the response is lost, a pending status must still be retryable.
+        # GitHub may accept a transition even when its response is lost.
+        # Invalidate the previous status before sending, so a recovery can
+        # re-publish it instead of incorrectly suppressing it as a duplicate.
+        record.pop("data_status", None)
         record["data_attempt"] = True
         save(path, record)
         api(

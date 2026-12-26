@@ -1,5 +1,6 @@
 """The private publication step participates in the existing offline review fixture."""
 
+from contextlib import chdir, nullcontext
 import fcntl
 import json
 import os
@@ -98,6 +99,104 @@ class ReviewIntakeTests(unittest.TestCase):
         self.reviews = 2
         review.run_once(self.cfg)
         self.assertEqual(self.signals(), ["success", "PUT"])
+
+    def test_local_actions_plan_reports_for_single_page_reach_both_merge_checks(self):
+        # Real local git objects and a pull ref. Only the network and the two
+        # model responses are simulated across the review -> Actions boundary.
+        root = self.cfg["state"].parent
+        repo = root / "repo"
+        repo.mkdir()
+        self.enterContext(chdir(repo))
+        git = review.gate.git
+        git("init", "--quiet", "--initial-branch=main")
+        git("remote", "add", "origin", ".")
+        commit = (
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "user.email=demo@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--quiet",
+        )
+        git(*commit, "--allow-empty", "-m", "Base")
+        base = git("rev-parse", "HEAD").decode().strip()
+        page = repo / "evaluations/demo/task.json"
+        page.parent.mkdir(parents=True)
+        page.write_text('{"title":"Demo"}')
+        git("add", "evaluations/demo/task.json")
+        git(*commit, "-m", "Page")
+        head = git("rev-parse", "HEAD").decode().strip()
+        git("update-ref", "refs/pull/12/head", head)
+        git("switch", "--quiet", "--detach", base)
+        project, diff = review.gate.patch("12", base, head)
+        self.assertEqual(project, "demo")
+        pr = dict(fixture.PR, base=dict(fixture.PR["base"], sha=base), head={"sha": head})
+        self.enterContext(patch.multiple(fixture, BASE=base, HEAD=head, PR=pr))
+        self.current.unlink()
+        (root / base).mkdir()
+        self.current.symlink_to(root / base)
+        self.local.state = self.cfg["state"] / f"12-{base}-{head}.json"
+        self.local.diff.return_value = (project, diff, "doc")
+        passing = dict(fixture.PASS, base=base, head=head)
+        self.local.codex.return_value = passing
+        review.run_once(self.cfg)
+        dispatch = self.local.events.pop()[2]["inputs"]
+
+        event = root / "event.json"
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                GITHUB_EVENT_PATH=str(event),
+                GITHUB_REPOSITORY=fixture.REPO,
+                GITHUB_REPOSITORY_OWNER="owner",
+                GITHUB_ACTOR="owner",
+                GITHUB_RUN_ID="1",
+                GITHUB_SHA=base,
+                GITHUB_REF="refs/heads/main",
+                GITHUB_STEP_SUMMARY=str(root / "summary.md"),
+            )
+        )
+        statuses = []
+
+        def actions_api(path, data=None):
+            if path == "/pulls/12":
+                return pr
+            self.assertEqual(path, f"/statuses/{head}")
+            self.assertEqual(data["context"], "workbench-review")
+            statuses.append(dict(data, creator={"login": "github-actions[bot]"}))
+
+        def node_api(repo, path, method="GET", payload=None):
+            if "/statuses?" in path:
+                return [statuses[-1]]
+            return self.reply(repo, path, method, payload)
+
+        self.enterContext(patch.object(review.gate, "api", side_effect=actions_api))
+        self.local.api.side_effect = node_api
+        # Keep the trusted local pair valid throughout. The remote result must
+        # independently prevent intake, even when a single opinion was green.
+        for secondary, state, accept in (
+            ("", "success", False),
+            (json.dumps(dict(passing, decision="changes", findings=["fix"])), "failure", False),
+            (json.dumps(dict(passing, head=base)), "error", False),
+            (dispatch["secondary"], "success", True),
+        ):
+            with self.subTest(state=state, accept=accept):
+                event.write_text(json.dumps({"inputs": dict(dispatch, secondary=secondary)}))
+                with nullcontext() if state == "success" else self.assertRaises(ValueError):
+                    review.gate.actions("plan")
+                self.assertEqual(statuses[-1]["state"], state)
+                if state == "success":
+                    self.assertEqual(
+                        statuses[-1]["description"],
+                        f"{2 if accept else 1} review(s) passed against {base[:12]}",
+                    )
+                self.assertEqual(review.verified(fixture.REPO, pr, reviews=2), accept)
+                review.try_merge(self.cfg, pr, self.local.state, self.record())
+                self.assertEqual(self.signals(), ["success", "PUT"] if accept else [])
+                self.assertEqual(self.prepare.call_count, int(accept))
 
     def test_missing_negative_stale_or_expired_reviews_never_reach_intake(self):
         record = self.record()
@@ -216,6 +315,33 @@ class ReviewIntakeTests(unittest.TestCase):
         self.mergeable = "clean"
         review.run_once(self.cfg)
         self.assertEqual(self.signals(), ["success", "PUT"])
+        self.prepare.assert_called_once()
+
+    def test_lost_failure_response_must_not_suppress_recovery_status(self):
+        def lose_response(repo, path, method="GET", payload=None):
+            response = self.reply(repo, path, method, payload)
+            if method == "POST" and payload["state"] == "failure":
+                self.assertNotIn("data_status", self.record())
+                self.assertTrue(self.record()["data_attempt"])
+                raise TimeoutError
+            return response
+
+        self.local.api.side_effect = lose_response
+        self.recheck.side_effect = lambda *_: setattr(self, "ci_success", False)
+        review.run_once(self.cfg)
+        self.assertEqual(self.signals(), ["success"])
+        self.ci_success = True
+        self.recheck.side_effect = PermissionError()
+        with self.assertRaises(TimeoutError):
+            review.run_once(self.cfg)
+        self.assertEqual(self.signals(), ["success", "failure"])
+        self.recheck.side_effect = None
+        self.mergeable = "unstable"
+        review.run_once(self.cfg)
+        self.assertEqual(self.signals(), ["success", "failure", "success"])
+        self.mergeable = "clean"
+        review.run_once(self.cfg)
+        self.assertEqual(self.signals(), ["success", "failure", "success", "PUT"])
         self.prepare.assert_called_once()
 
     def test_new_unstable_or_blocked_pr_is_not_a_data_retry(self):

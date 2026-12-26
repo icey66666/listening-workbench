@@ -76,6 +76,13 @@ class RetentionTests(unittest.TestCase):
         r.prune(self.cfg)
         self.assertTrue((private / "audio/q.wav").exists())
 
+    def test_wav_dotfile_is_accounted_for_like_intake(self):
+        pack = self.pack(1)
+        (pack / "audio/q.wav").rename(pack / "audio/.wav")
+        r.reserve(self.cfg, 1)
+        r.prune(self.cfg)
+        self.assertFalse(pack.exists())
+
     def test_links_and_ambiguous_records_are_preserved(self):
         pack = self.pack(1)
         for path in (

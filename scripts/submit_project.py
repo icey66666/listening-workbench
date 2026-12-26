@@ -143,7 +143,7 @@ def submit(project, pr, inbox, data, version):
     )
     require(
         all("steps" not in item or item["steps"] == result["task"]["steps"] for item in result["items"]),
-        "自助项目不能用私有题单改写公开的作答步骤，请将规则放入 task.json。",
+        "自助模式不支持逐题改写步骤。请保留私密提示，联系维护者使用私有审核与手工绑定，切勿公开。",
     )
     digest = hashlib.sha256(manifest)
     for item in result["items"]:

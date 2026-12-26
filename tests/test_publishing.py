@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from audit import gate
 from core.projects import load_project
-from ops import publishing
+from ops import publishing, deploy
 from run import lines, sample, write
 from scripts import submit_project
 
@@ -72,7 +72,7 @@ class PublishingTests(unittest.TestCase):
         write(runtime / "projects.json", self.manual)
         self.snapshot(self.base, self.manual)
         with closing(sqlite3.connect(runtime / "workbench.sqlite3")) as db:
-            db.execute("CREATE TABLE project_versions(project TEXT, version TEXT)")
+            db.execute("CREATE TABLE project_versions(project TEXT, version TEXT, fingerprint TEXT)")
 
     def git(self, *args):
         return subprocess.check_output(
@@ -95,11 +95,12 @@ class PublishingTests(unittest.TestCase):
         url = f"https://github.com/{REPO}.git"
         return gate.git(*(self.code.as_uri() if x == url else x for x in args))
 
-    def request(self, slug="first", number=12):
+    def request(self, slug="first", number=12, template="single"):
         base = self.git("rev-parse", "HEAD")
         page = self.code / "evaluations" / slug
         page.mkdir(parents=True)
-        (page / "task.json").write_bytes((TRUSTED / "evaluations/single/task.json").read_bytes())
+        for source in (TRUSTED / "evaluations" / template).iterdir():
+            (page / source.name).write_bytes(source.read_bytes())
         self.git("add", "evaluations")
         self.git("commit", "-qm", "Proposed page")
         head = self.git("rev-parse", "HEAD")
@@ -169,10 +170,17 @@ class PublishingTests(unittest.TestCase):
             publishing.prepare(self.cfg, record, self.fetch)
         self.assertFalse(list(Path(self.cfg["publish"]["vault"]).iterdir()))
 
+    def test_custom_page_freezes_and_reloads_with_the_same_components(self):
+        path = self.merge(self.request(template="custom"))
+        item = load_project(self.code, "first", self.compose()["first"])
+        self.assertEqual(item["renderer"], "custom")
+        self.assertEqual(len(item["components"]), 3)
+        self.assertEqual(item["fingerprint"], publishing.load(path)["publication"]["fingerprint"])
+
     def test_previous_version_must_not_be_reused(self):
         record = self.request()
         with closing(sqlite3.connect(Path(self.settings["runtime"]) / "workbench.sqlite3")) as db:
-            db.execute("INSERT INTO project_versions VALUES('first', 'v1')")
+            db.execute("INSERT INTO project_versions VALUES('first', 'v1','different')")
             db.commit()
         with self.assertRaises(ValueError):
             publishing.prepare(self.cfg, record, self.fetch)
@@ -238,6 +246,71 @@ class PublishingTests(unittest.TestCase):
         self.assertFalse(updated["listener_visible"])
         self.assertEqual(updated["root"], old["first"]["root"])
 
+        self.assertEqual(publishing.restricted(self.settings, old)["first"], updated)
+        # A failed switch restores the prior code with the reduced audience.
+        previous = self.state / current
+        previous.mkdir()
+        new = self.state / self.git("rev-parse", "HEAD")
+        new.mkdir()
+        self.snapshot(new.name, self.compose(current))
+        deploy.switch(self.state / "current", previous)
+        self.settings.update(unit="isolated", port=1, backup_dir=str(self.state))
+        seen = []
+
+        def probe(port, version):
+            active = (self.state / "current").resolve()
+            self.assertEqual(active.name, version)
+            view = publishing.restricted(self.settings, publishing.load(self.snapshots / (version + ".json")))
+            self.assertEqual(view["first"]["codes"], ["dev", "rate"])
+            seen.append(version)
+            if active == new:
+                raise RuntimeError("simulated startup failure")
+
+        with (
+            patch.object(deploy, "snapshot"),
+            patch.object(deploy, "run"),
+            patch.object(deploy, "healthy", probe),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated startup failure"):
+                deploy.deploy(self.settings, new)
+        self.assertEqual(seen, [new.name, current])
+        self.assertEqual((self.state / "current").resolve(), previous)
+        self.assertEqual(publishing.load(self.snapshots / (current + ".json")), old)
+
+    def test_replay_after_rollback_only_accepts_the_same_frozen_versions(self):
+        self.merge(self.request())
+        sha1 = self.git("rev-parse", "HEAD")
+        self.snapshot(sha1, self.compose())
+        data = self.inbox / "first/batch"
+        page = self.code / "evaluations/first/task.json"
+        database = Path(self.settings["runtime"]) / "workbench.sqlite3"
+        for n in (2, 3):
+            pr = 10 + n * 10
+            version = f"v{n}"
+            base = self.git("rev-parse", "HEAD")
+            write(page, dict(publishing.load(page), title=version))
+            self.git("commit", "-qam", version)
+            head = self.git("rev-parse", "HEAD")
+            self.git("update-ref", f"refs/pull/{pr}/head", head)
+            with patch("builtins.print"):
+                submit_project.submit("first", pr, data.parent, data, version)
+            record = dict(project="first", repo=REPO, uid="11", head=head, base=base, pr=pr)
+            receipt = publishing.load(self.merge(record))
+            expected = self.compose(sha1)
+            self.assertEqual(expected["first"]["version"], version)
+            with closing(sqlite3.connect(database)) as db:
+                db.execute(
+                    "INSERT INTO project_versions VALUES('first',?,?)",
+                    (version, receipt["publication"]["fingerprint"]),
+                )
+                db.commit()
+            self.assertEqual(self.compose(sha1), expected)
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("UPDATE project_versions SET fingerprint='different' WHERE version='v2'")
+            db.commit()
+        with self.assertRaises(ValueError):
+            self.compose(sha1)
+
     def test_cached_versions_rechecked_and_multiple_unpublished_batches_refused(self):
         path = self.merge(self.request())
         record = publishing.load(path)
@@ -247,7 +320,7 @@ class PublishingTests(unittest.TestCase):
         (self.state / "current").symlink_to(ref)
         publishing.recheck(self.cfg, record)
         with closing(sqlite3.connect(Path(self.settings["runtime"]) / "workbench.sqlite3")) as db:
-            db.execute("INSERT INTO project_versions VALUES('first','v1')")
+            db.execute("INSERT INTO project_versions VALUES('first','v1','different')")
             db.commit()
         with self.assertRaises(ValueError):
             publishing.recheck(self.cfg, record)
