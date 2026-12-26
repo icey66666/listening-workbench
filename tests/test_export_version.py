@@ -1,17 +1,20 @@
-from contextlib import closing
-import os
-import json
-from pathlib import Path
-import sqlite3
-import tempfile
-import unittest
-from unittest.mock import patch
 import fcntl
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
 
 from core.projects import SCHEMA
 from ops import deploy
-import sys
-from ops.export_version import export
+from ops.export_version import export, worker
 
 
 class HistoryTests(unittest.TestCase):
@@ -19,40 +22,74 @@ class HistoryTests(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o077))
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         vault = state / "vault"
-        root = vault / ("wbpack-" + "b" * 32)
-        for p in [vault, root, state / "bindings"]:
+        releases = state / "releases"
+        review = state / "review-state"
+        for p in [vault, releases, review, state / "bindings"]:
             p.mkdir(mode=0o700)
         old, new = "a" * 40, "b" * 40
-        for release in [old, new]:
-            (state / release).mkdir()
+        repo = "example/site"
+
+        def bind(index, sha):
+            (releases / sha).mkdir()
+            root = vault / ("wbpack-" + sha[:32])
+            root.mkdir(mode=0o700)
+            fp = str(index) * 64
+            receipt = f"{index}-{'c' * 40}-{'d' * 40}.json"
+            spec = dict(version=f"v{index}", root=str(root), expected_fingerprint=fp, receipt=receipt)
+            proof = dict(
+                stage="merged",
+                merge_sha=sha,
+                created=1,
+                merge_started=2,
+                merge_confirmed=3,
+                pr=index,
+                base="c" * 40,
+                head="d" * 40,
+                repo=repo,
+                project="speech",
+                uid="123",
+                publication=dict(spec=spec, fingerprint=fp),
+            )
+            (review / receipt).write_text(json.dumps(proof))
+            (state / "bindings" / (sha + ".json")).write_text(json.dumps({"speech": spec}))
+            return spec
+
+        original = bind(1, old)
+        latest = bind(2, new)
         link = state / "current"
-        link.symlink_to(old)
+        link.symlink_to(releases / old)
         health = self.enterContext(patch("ops.export_version.healthy"))
-        for file, value in (
-            (
-                "deploy",
+        proc = self.enterContext(patch("ops.export_version.worker"))
+        proc.return_value = ("10", 20, time.time_ns() + 1000_000_000_000)
+        (state / "deploy.json").write_text(
+            json.dumps(
                 dict(
                     port=8080,
                     state=str(state),
                     publisher=True,
+                    repo=repo,
                     runtime=str(state),
                     backup_dir=str(state),
                     unit="temporary",
-                ),
-            ),
-            (
-                "bindings/" + ("e" * 40),
-                {"speech": dict(version="v1", root=str(vault / ("wbpack-" + "d" * 32)))},
-            ),
-            ("review", dict(publish=dict(vault=str(vault), projects={"speech": {}}))),
-            ("bindings/" + new, {"speech": dict(version="v2", root=str(vault / ("wbpack-" + "a" * 32)))}),
-            ("bindings/" + old, {"speech": dict(version="v1", root=str(root))}),
-        ):
-            (state / (file + ".json")).write_text(json.dumps(value))
+                )
+            )
+        )
+        (state / "review.json").write_text(
+            json.dumps(
+                dict(
+                    repo=repo,
+                    state=str(review),
+                    publish=dict(vault=str(vault), projects={"speech": {"author": "123"}}),
+                )
+            )
+        )
         with closing(sqlite3.connect(state / "workbench.sqlite3")) as db:
             db.executescript(SCHEMA)
             for name, version in [("speech", "v1"), ("speech", "v2"), ("other", "v1")]:
-                db.execute("INSERT INTO project_versions VALUES (?,?,'fp',X'01','now')", (name, version))
+                db.execute(
+                    "INSERT INTO project_versions VALUES (?,?,?,X'01','now')",
+                    (name, version, version[-1] * 64),
+                )
                 db.execute(
                     """INSERT INTO project_answers VALUES (?,?,'one',1,'q','one','annotator',2,
                 '{"locked":{"pick":"a"}}','[{"id":"a","source":"x"}]',1,'now')""",
@@ -74,7 +111,7 @@ class HistoryTests(unittest.TestCase):
 
             with (
                 patch.object(sys, "argv", ["deploy", "--config", str(state / "deploy.json")]),
-                patch.object(deploy, "release_for", return_value=state / new),
+                patch.object(deploy, "release_for", return_value=releases / new),
                 patch.object(deploy, "rehearse", return_value=None),
                 patch.object(deploy.publishing, "check_snapshot", return_value=None),
                 patch.object(deploy, "run", side_effect=finishing),
@@ -121,6 +158,57 @@ class HistoryTests(unittest.TestCase):
                 export(state, "speech", "v1")
             self.assertFalse((state / "exports").exists())
         current.write_bytes(saved)
+
+        def denied():
+            with self.assertRaises((ValueError, OSError)):
+                export(state, "speech", "v1")
+            self.assertFalse((state / "exports").exists())
+
+        started = proc.return_value
+        proc.return_value = ("10", 20, current.lstat().st_ctime_ns - 1)
+        denied()  # Same service SHA, on-disk binding newer than worker
+        proc.return_value = started
+        first = state / "bindings" / (old + ".json")
+        backup = first.with_name("backup.json")
+        first.rename(backup)
+        denied()
+        backup.rename(first)
+        duplicate = first.with_name("e" * 40 + ".json")
+        (releases / duplicate.stem).mkdir()
+        duplicate.write_text(json.dumps({"speech": dict(original, root=latest["root"])}))
+        denied()
+        duplicate.write_bytes(first.read_bytes())
+        receipt = review / original["receipt"]
+        data = json.loads(receipt.read_text())
+        receipt.write_text(json.dumps(dict(data, stage="dispatched")))
+        denied()
+        receipt.write_text(json.dumps(data))
+        self.assertFalse((state / "exports").exists())
+        dbpath = state / "workbench.sqlite3"
+        with closing(sqlite3.connect(dbpath)) as conn:
+            for v in ("v1", "v2"):
+                conn.execute("UPDATE project_versions SET fingerprint='other' WHERE version=?", (v,))
+                conn.commit()
+                denied()
+                conn.execute("UPDATE project_versions SET fingerprint=? WHERE version=?", (v[-1] * 64, v))
+                conn.commit()
+        another = state / "second.sqlite3"
+        saved_db = state / "saved.sqlite3"
+        dbpath.rename(saved_db)
+        shutil.copy(saved_db, another)
+        with closing(sqlite3.connect(another)) as conn:
+            conn.execute("UPDATE project_answers SET reviewer='other'")
+            conn.commit()
+        dbpath.symlink_to(another)
+        denied()
+        dbpath.unlink()
+        saved_db.rename(dbpath)
+        # A restart during streaming should discard the private partial file.
+        proc.side_effect = [started, started, ("11", 30, started[2])]
+        with self.assertRaises(ValueError):
+            export(state, "speech", "v1")
+        self.assertEqual(list((state / "exports").iterdir()), [])
+        proc.side_effect = None
         after = export(state, "speech", "v1")
         self.assertEqual(after.stat().st_mode & 0o777, 0o600)
         health.assert_called_with(8080, new, seconds=5)
@@ -132,3 +220,30 @@ class HistoryTests(unittest.TestCase):
         for pair in [("other", "v1"), ("speech", "v2"), ("../speech", "v1")]:
             with self.assertRaises(ValueError):
                 export(state, *pair)
+
+    def test_main_worker_identity_and_release(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        release = state / "releases" / ("a" * 40)
+        release.mkdir(parents=True)
+        (state / "ops").mkdir()
+        (state / "deploy.json").write_text("{}")
+        (state / "ops/serve.py").write_text(
+            "import os,time\nos.chdir('releases/'+'a'*40)\nprint('ready',flush=True)\ntime.sleep(10)\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-IB", "ops/serve.py", "deploy.json"],
+            cwd=state,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                with patch("ops.export_version.subprocess.check_output", return_value=str(child.pid)):
+                    pid, ticks, started = worker("example", release)
+                    self.assertEqual(pid, str(child.pid))
+                    self.assertGreater(ticks, 0)
+                    self.assertLess(started, time.time_ns())
+                    with self.assertRaises(ValueError):
+                        worker("example", release.parent)
+            finally:
+                child.terminate()
