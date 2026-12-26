@@ -1,7 +1,7 @@
 # Listening Workbench · 语音听测工作台
 
 [![CI](https://github.com/realogisosetsuna/listening-workbench/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/realogisosetsuna/listening-workbench/actions/workflows/ci.yml)
-[贡献指南](CONTRIBUTING.md) · [题目接口](docs/project-api.md) · [自定义页面](docs/custom-page.md) · [PR 审查](docs/automation.md) · [部署](docs/deployment.md)
+[协作者手册](CONTRIBUTING.md) · [站点管理手册](docs/owner-guide.md) · [题目接口](docs/project-api.md) · [自定义页面](docs/custom-page.md) · [PR 审查](docs/automation.md) · [部署](docs/deployment.md)
 
 一套适合科研团队的听测与标注网站。演示自带合成测试音、三类临时访问码和独立 SQLite 数据库。团队成员只需新增自己的评测目录，即可复用任务大厅、播放、草稿保存、进度恢复、权限检查和结果导出。
 
@@ -41,15 +41,15 @@ cp -r evaluations/ab evaluations/my-listening
 python run.py --dev --project my-listening
 ```
 
-编辑 `evaluations/my-listening/task.json` 后重新启动。若已有授权音频，准备 [私有题目清单](docs/project-api.md)，在命令末尾追加 `--data /path/to/private-directory`。实验代码走 PR，**音频、标准答案、原始标注和服务器映射只留在私有环境**。正式服务只加载明确授权的项目和版本。公开代码不意味着对外公开评测数据。
+编辑 `evaluations/my-listening/task.json` 后重新启动。使用真实音频前请确认已获授权，预览环境、代码和依赖均可信。准备 [私有题目清单](docs/project-api.md)，在命令末尾追加 `--data /path/to/private-directory`。实验代码走 PR，**音频、标准答案、原始标注和服务器映射只留在私有环境**。正式服务只加载明确授权的项目和版本。公开代码不意味着对外公开评测数据。
 
 ## 怎样协作
 
-第一次提交实验，请从[把自己的听测页面和录音一起上线](docs/publishing.md)开始。用一题参考音比较跑通本地加载、草稿和导出，再按清单交付私有数据。要了解谁能合并、为什么在等待，见[自动审查与合并](docs/automation.md)。
+**开发新页面请读[协作者手册](CONTRIBUTING.md)，管理网站请读[站点管理手册](docs/owner-guide.md)。** 先用[一题三音轨示例](docs/publishing.md)跑通录音、草稿和导出。也可以让你的 Codex 先读 [AGENTS.md](AGENTS.md)。
 
-1. 从最新 `main` 创建分支。外部同学先 fork，按 [贡献指南](CONTRIBUTING.md) 提交。可以让本地 Codex 先读 [AGENTS.md](AGENTS.md)。
-2. GitHub 在独立环境运行测试，受信任的审核程序使用主分支规则审核 PR。一个项目内的普通页面变更可由 Codex 审查后自动合并。公共接口等修改需额外复核。自动合并按授权名单启用。
-3. 部署节点只拉取通过检查的主分支。独立数据库和端口验证通过后切换，保留原答卷及可回退版本。新页面可以先合并，正式站只展示已经绑定数据且用户有权访问的项目。详情见 [运维文档](docs/deployment.md)。
+1. 首次开通自助发布时，维护者核对 GitHub 账号、项目名、服务器账号及允许的参与人群。使用约定目录时，无须向站长发送地址。请先按[交付示例](docs/publishing.md#让服务账号读取材料)准备 Linux 环境和仅授予服务账号的 POSIX ACL。
+2. 协作者 Fork 后从最新 `main` 建分支，开发一个项目，推送后创建草稿 PR。按[协作者手册第 6 节](CONTRIBUTING.md#首次安装独立登记工具)单独安装主线登记工具。在投稿仓库根目录调用独立工具，使用站长私下提供的服务账号名核验授权，登记成功再标为可审查。公开 PR 不填写真实地址。已有项目换版先导出或确认旧答卷安排，再按[换版示例](CONTRIBUTING.md#现有项目从-v1-换到-v2)填写新旧版本。
+3. GitHub 执行测试，节点安排 [Codex 审查](docs/automation.md)，确认私有材料与本次提交匹配后才自动合并自助项目。主线测试通过后，部署服务在独立端口演练、备份并切换。公共代码和手工管理的任务按[运维流程](docs/deployment.md)处理。
 
 ## 运行检查
 

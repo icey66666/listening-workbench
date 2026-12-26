@@ -1,77 +1,187 @@
-# 提交你的听测实验
+# 协作者手册 · 把你的听测页面发布到工作台
 
-**有自己的录音，想做完页面就发链接给志愿者？** 按[从本地题单到公网验收的完整示例](docs/publishing.md)操作。先和维护者约定未占用的项目名，提供 GitHub 用户名用于审查授权。你可以独立开发页面和准备数据，正式绑定由维护者或受托运维 Agent 完成。
+假设你有一批录音，想请志愿者听一段参考音，从两个候选中选出更接近参考的一段。下面用项目名 `voice-match` 走一遍从开发到发布的流程。请把示例名、PR 编号和版本换成自己的。
 
-目标是一个实验一个目录。网页、接口定义和合成样例可以公开。真实音频、身份、评价、标准答案、访问码和数据目录只留在私有环境。即使之后删掉文件，已推送的提交及公开 PR 仍可能包含内容，提交前请检查完整差异。
+**推荐流程**　一次开通项目 → Fork 后开发 → 用合成音和私有题单分别试做 → 提草稿 PR → 在私有目录登记数据 → 转为可审查 → 系统审查、合并和发布 → 登录正式站验收。
 
-## 1. 从最新版 main 创建分支
+项目开通自助发布后，每次投稿由你直接把数据位置登记给部署节点。站长无需逐次转发地址、复制文件或重启服务。**GitHub 仓库和 PR 都是公开的。** 任何时候都不要把实际路径、录音、答案、模型对应表、个人信息、答卷、申请文件或访问码贴到 PR、提交记录、附件、截图和日志中。
 
-一般贡献者先点击仓库右上角 **Fork**。将下面的 `YOUR-GITHUB-LOGIN` 换成自己的 GitHub 用户名。在已有同名仓库时，先核对远程地址。
+## 1. 先看网站怎样找到你的项目
+
+| 位置 | 谁维护 | 在本例中做什么 |
+| --- | --- | --- |
+| [evaluations/](evaluations/) | 你 | `voice-match/task.json` 定义标题、必听音轨、问题和提交字段。可选自定义作答区 |
+| [static/](static/)、[server.py](server.py)、[core/](core/) | 平台 | 公用前端负责登录、播放、草稿和切题。Python 服务检查权限、读取题单、保存答卷并导出 |
+| 仓库外的私有交付目录 | 你 | 保存 `manifest.jsonl`、WAV 和对应本次 PR 的申请文件，支持 node2 只读访问 |
+| [audit/](audit/)、[ops/](ops/) 和 GitHub Actions | 站点维护者 | 按作者和项目审核，核对申请、复制发布数据、部署及回退 |
+
+目录名 `voice-match` 就是项目 ID，也称 `slug`。它同时出现在页面目录、私有申请和网址 `/#project=voice-match` 中。项目 ID 最长 80 个字符，首字符为小写英文字母或数字，之后还可用短横线和下划线。你可以直接复用工作台的后端、数据库和域名。
+
+### 首次开通时，私下发给站长或受托维护者
+
+> 我的 GitHub 用户名是 ______，申请维护项目 `voice-match`。我在 node2 或共享存储使用的账号是 ______，我会按站点约定在自己账号下准备项目专用交付目录。录音获准用于 ______，允许的标注者、试听者和结果查看者分别是 ______，公网使用范围和有效期为 ______。请帮我开通按项目审核和私有自助发布，并告知正式站入口。
+
+默认交付目录按 `交付根目录/服务器用户名/listening-inbox/项目名` 约定。向维护者确认站点统一的交付根目录和服务账号，按[目录权限示例](docs/publishing.md#让服务账号读取材料)建好自己的目录，只需通知对方已准备好。首次开通也不用把真实地址发给站长。若使用约定外的独立挂载，请提前私下协调。维护者核对 GitHub 数字 ID、服务器文件所有者、目录和参与者权限。首次自助授权只开通新项目。你可以一边等待开通，一边完成本地开发。使用你自己的系统账号，不需要站长的工作区、登录凭据或原仓库写权限。更换项目、交付目录或开放范围时需要重新确认。GitHub 授权与网站访问码分别管理，能提 PR 并不自动获得查看答卷的权限。
+
+## 2. 从最新主线创建开发分支
+
+在[原仓库](https://github.com/realogisosetsuna/listening-workbench)点击 **Fork**，得到自己账号下的副本。将下方 `YOUR-GITHUB-LOGIN` 换成自己的用户名。已有本地副本时用 `git remote -v` 核对地址，跳过已完成的克隆和远程配置。
 
 ```bash
 git clone https://github.com/YOUR-GITHUB-LOGIN/listening-workbench.git
 cd listening-workbench
 git remote add upstream https://github.com/realogisosetsuna/listening-workbench.git
 git fetch upstream
-git switch -c feat/my-listening upstream/main
+git switch -c feat/voice-match upstream/main
 ```
 
-已有原仓库写权限的同事可以直接克隆 [原仓库](https://github.com/realogisosetsuna/listening-workbench)，从最新 `origin/main` 创建自己的分支。以下示例里的 `my-listening` 均可替换为新的项目名。
-
-## 2. 复制样例并在自己的电脑上运行
-
-推荐 Linux 或 WSL，使用 Python 3.11、Node.js 22、FFmpeg 和 SoX。以下命令从仓库根目录运行。
+`origin` 指向你的副本，`upstream` 指向原仓库。下一次开发从最新的 `upstream/main` 再建分支。推荐 Linux 或 WSL、Python 3.11、Node.js 22、FFmpeg 和 SoX。以下命令在仓库根目录执行。
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements/dev.txt
 python -m playwright install --with-deps chromium
-cp -R evaluations/ab evaluations/my-listening
-python run.py --dev --project my-listening
 ```
 
-打开 [本地演示](http://127.0.0.1:5000/#project=my-listening)，填写一个固定代号，从终端选择对应角色的临时访问码。每次启动独立生成合成测试音和数据库。退出后测试答卷会丢弃，导出验证请在退出前完成。
+## 3. 复制模板，设计自己的作答页面
 
-| 需求 | 复制哪个目录 |
+| 需要志愿者做什么 | 从哪个示例开始 |
 | --- | --- |
-| 单段音频评分、单选、听写 | [single](evaluations/single) |
-| 参考音和多个候选、允许平局 | [ab](evaluations/ab) |
-| 逐段打分、整体排序 | [panel](evaluations/panel) |
-| 先锁定初判，再看提示 | [staged](evaluations/staged) |
-| 自定义交互和样式 | [custom](evaluations/custom) |
+| 听一段、打分、分类、听写 | [single](evaluations/single) |
+| 听参考音，盲选候选，允许平局 | [ab](evaluations/ab) |
+| 对多段候选分别打分，再整体排序 | [panel](evaluations/panel) |
+| 先锁定初判，再显示提示和下一组问题 | [staged](evaluations/staged) |
+| 多选问题类型、标记起止时间 | [segment](evaluations/segment) |
+| 自己画评分控件或设计交互 | [custom](evaluations/custom) |
 
-标准任务只需编辑 `task.json`。字段、步骤、逐题清单和导出格式见[项目接口](docs/project-api.md)。需要特殊控件时看[自定义作答区](docs/custom-page.md)。如果跨项目修改公共逻辑，请在 PR 中说明影响并补充回归测试。
+本例选 `ab`。新项目只复制一次。维护已有项目时直接编辑原目录。
 
-也可以把以下任务交给自己的 Codex，按需修改实验描述。
+```bash
+cp -R evaluations/ab evaluations/voice-match
+python run.py --dev --project voice-match
+```
 
-> 请阅读 AGENTS.md 和 docs/project-api.md。只在 evaluations/my-listening 下实现一项有参考音的盲听比较。候选可变，允许平局和文字备注。请使用合成音频验证，检查交换顺序后选中的匿名音轨是否正确入库，列出我还需确认的实验规则。
+打开[本地预览](http://127.0.0.1:5000/#project=voice-match)，填一个固定代号，用终端里的 `annotator` 临时码登录，先试做三道合成音题。Ctrl+C 停止服务。每次重启会生成新临时码并清空演示答卷。
 
-## 3. 复测并提交
+现在编辑 `evaluations/voice-match/task.json`，改标题和题干，重启预览。例如保留 `listen` 中的 `reference` 与 `candidate`，要求听完参考音和所有候选。让 `pick` 问题允许平局，另加可选 `text` 备注。对照[原版题型](evaluations/ab/task.json)和[字段说明](docs/project-api.md)调整。没有参考音的实验要同时调整必听角色和题单。自助发布时请把步骤写在公开的 `task.json`，若提示要保密，用[延迟揭示的占位符](docs/project-api.md#逐题保密提示)填写私下的描述。需要改变逐题评分规则、选项或必听条件时，请提前协调手工核验。
 
-直接复制 `ab` 后，每道题需要一条参考音和至少两条候选。可复制[配套的三音轨题单](docs/publishing.md)，也可在去掉 `listen` 中的 `reference` 后使用纯候选题。
+**一份自助 PR 只新增或修改一个已获授权项目的文件。** 标准题只要 `task.json`。自定义题型另加 `page.html`、`page.js`、`style.css`，按[自定义作答区接口](docs/custom-page.md)把选择交给工作台保存。使用普通文件，保留非可执行权限。删除、重命名、跨项目修改、共享代码或新接口需要另行协调。
 
-启动时追加 `--data "$MY_DATASET"` 可读取自己有权使用的私有目录。目录内准备 `manifest.jsonl` 及对应的 PCM WAV，目录应位于仓库外。实际数据只在可信本地环境验证。提交记录、PR 正文、截图、日志和 CI 都使用合成数据。
+也可以把下面的任务交给你的 Codex。
 
-- 用标注者身份测试必听条件、缺项提示、保存草稿、刷新恢复、提交和重复打开。打开两个窗口模拟版本冲突。
-- 多音频任务交换候选位置，使用开发者的「统计与导出」核对 JSON 中 `track_map` 和已提交回答。试听者应只能播放和切题。
-- 在手机宽度、桌面和键盘操作下各试一次。自动浏览器测试覆盖内置样例，新增项目需要单独打开验证。
+> 先阅读 AGENTS.md 和 CONTRIBUTING.md，只在 evaluations/voice-match 下开发。请实现有参考音的多候选盲听，允许平局和文字备注。使用合成音验证必听限制、刷新续答和导出的匿名音轨映射。列出需要我确认的实验规则。不要接触私有数据或正式服务。
+
+## 4. 用你自己的题单验证
+
+在仓库外准备私有交付目录，下文用 `INBOX` 表示。把本次材料放入它的下级目录 `v1/`，里面有 `manifest.jsonl` 和 `audio/`。**第一次操作先看[一题三音轨示例](docs/publishing.md)**，可以直接生成合成音跑通预览，再准备获授权的材料。
+
+预览会执行开发分支的代码。读取真实数据前，在单人使用的可信开发机上核对项目代码、页面脚本和依赖，确认安全并有权使用材料。无法确认时只用合成音。下例假设材料已放入交付目录。若仍在本机设计页面，预览时也可指向一份单独的、已获准在本机使用的副本。共享节点上其他用户有可能看到命令行展开的路径，请在本机完成预览。
+
+```bash
+read -r -p '请输入包含 v1 的目录绝对路径 ' INBOX
+python run.py --dev --project voice-match --data "$INBOX/v1"
+```
+
+预览与登记是两步。登记工具无法判断评分的含义。请在预览时试听并核对题量、参考音与候选、评分方向、平局和匿名音轨对应关系。测试提交和导出时用合成数据。退出前分别检查以下情况。
+
+- **标注者**能听完后作答，缺项时有提示。能保存、刷新、继续作答、提交。用两个窗口测试保存冲突。
+- **开发者**能在「统计与导出」用同一行的 `track_map` 还原选择。调换候选顺序后仍对应正确音频。
+- **试听者**能播放和切题，不能保存、提交或导出。
+- 桌面、手机宽度、键盘操作、长文本和失败重试都试一次。自动浏览器测试只覆盖内置样例。
+
+## 5. 推送代码，创建草稿 PR
+
+确认提交内容只有你的页面。检查完整差异后再执行提交和推送。
 
 ```bash
 python -m unittest discover -v
 python scripts/browser_test.py
-git add -- evaluations/my-listening
+git add -- evaluations/voice-match
 git diff --cached --check
 git diff --cached
 python scripts/check_public.py
-git commit -m "Add preference evaluation for my-listening"
-git push -u origin feat/my-listening
 ```
 
-在 GitHub 向原仓库的 `main` 创建 Pull Request，填写[PR 模板](.github/pull_request_template.md)，说明项目名、实验规则、复测结果和导出含义。审查后继续向原分支提交修复即可。若主分支更新，先在自己的分支中合入最新 `upstream/main`，原仓库分支使用 `origin/main`，再复测并推送。
+```bash
+git commit -m "Add voice-match listening evaluation"
+git push -u origin feat/voice-match
+```
 
-## 4. 等待审核和发布
+在 GitHub 选择原仓库 `main` 作为目标，你的 Fork 中的 `feat/voice-match` 作为来源。按 [PR 模板](.github/pull_request_template.md)写清项目 ID、评分规则、导出含义和合成样例测试结果。选择 **Create draft pull request**，记下原仓库的 PR 编号，例如 `#123`。草稿方便你继续准备材料，节点会等你标记完成后再审查。
 
-若希望代码和录音同时上线，先开草稿 PR，私下交付[数据和授权信息](docs/publishing.md)，等维护者安排好发布窗口再转为可审查。已授权的普通单项目 PR 有可能自动合并。修改其他项目、共享代码或文档需要另外安排审查。
+## 6. 私下登记数据，再转为可审查
 
-[Codex 审核流程](docs/automation.md)会核对具体提交。外部贡献者的 PR 可能需要维护者启动审核。正式发布前，通过私有渠道让维护者确认数据使用授权、目录、版本和访问范围。合并代码后，只有服务器已绑定且验证通过的项目才能在任务大厅看到。用有权限的访问码测试 `/#project=my-listening`，再分发志愿者链接。详见[部署指南](docs/deployment.md)。
+这是**填写数据地址**的步骤。请用交付目录所有者的账号在 Linux（glibc 2.28+）上操作。交付位置须支持 POSIX ACL 和安全重命名。请按[目录与复制示例](docs/publishing.md#让服务账号读取材料)设置项目目录的访问和默认 ACL，仅允许指定服务账号读取，普通组读不可用。交付目录的每级父目录必须归你或 root 所有，组和其他人不可写，只有 root 拥有且设了 sticky bit 的父目录允许例外。
+
+### 首次安装独立登记工具
+
+在能读写交付目录的机器上，使用自己的账号和新开的可信终端。**登记工具、投稿分支和交付目录分开放。** 不要激活投稿分支的虚拟环境，也不要用它的脚本或依赖读取私有材料。下面从原仓库的 `main` 单独克隆工具，创建专用虚拟环境，只安装主线固定的服务端依赖。无需安装浏览器。
+
+```bash
+TOOLS="$HOME/.local/share/listening-submit"
+(
+  set -eu
+  umask 077
+  cd "$HOME"
+  test ! -e "$TOOLS"
+  git clone --branch main --single-branch https://github.com/realogisosetsuna/listening-workbench.git "$TOOLS"
+  cd "$TOOLS"
+  python3 -I -m venv .venv
+  .venv/bin/python -I -m pip install -r requirements/base.txt
+)
+```
+
+安装失败先排查，已有同名目录时请核对来源。工具目录只跟随可信主线，勿在其中切换到投稿分支。更换安装位置后，请同步修改下文的 `TOOLS`。
+
+### 每次登记
+
+1. 进入**投稿分支的仓库根目录**，让工具读取本次提交。开发机不能访问交付目录时，在 node2 或共享挂载机器上另行检出已推送的分支。例如首次执行 `git clone --branch feat/voice-match https://github.com/YOUR-GITHUB-LOGIN/listening-workbench.git`，再 `cd listening-workbench`。以后每次推送后同步这份副本。登记时无需安装投稿分支依赖。
+2. 在新终端重新设置 `TOOLS` 和 `SERVICE_USER`。服务账号名必须由站长通过可信渠道私下提供，工具用它独立核对目录和文件的授权对象，不能根据现有 ACL 推测账号。核对 `git rev-parse HEAD` 与 PR 最后一次提交一致。
+3. **首次发布**用下方命令，不加 `--replace-version`。**项目已经上线**时请改用下方换版命令。
+
+```bash
+TOOLS="$HOME/.local/share/listening-submit"
+read -r -p '站长私下提供的服务账号名 ' SERVICE_USER
+git rev-parse HEAD
+"$TOOLS/.venv/bin/python" -IB "$TOOLS/scripts/submit_project.py" --service-user "$SERVICE_USER" --project voice-match --pr 123 --version v1
+```
+
+- 按终端提示依次输入两个**绝对路径**。第一项是事先登记的交付目录，第二项是包含本次 `manifest.jsonl` 的下级目录，例如第一项路径后加 `/v1`。输入时屏幕不会显示路径，请写完整路径，不能用 `~` 或变量名。GitHub 中不填写地址。
+- 独立工具离线核对本地提交与材料，写入私有文件 `PR-123-<完整提交号>.json`。它将相对目录、题数和内容摘要与 PR 编号、项目及本次提交对应起来。数据文件留在交付目录，节点稍后自行读取。**请不要把生成的 JSON 贴进 PR。**
+- 确认登记成功、文件可读、材料允许按约定范围开放，再返回 PR，勾选自助发布声明，点击 **Ready for review**。勾选框只帮助沟通，授权和数据以私有登记为准。
+
+### 现有项目从 v1 换到 v2
+
+1. **先处理旧答卷。** 在登记新版前，与实验负责人确认切换时间和旧答卷安排。有权限时先导出旧版，或与有权限的接收人确认如何完成旧版归档。旧答卷会保留，但正式站只展示和导出当前版。换版参数不会自动替你导出。
+2. 用新分支、新 PR、未使用过的版本号和新子目录 `v2/`。如果只更新材料，可以在 `task.json` 标题或描述中注明可公开的批次或更新日期。没有页面变更时请与维护者协调。
+3. 假设这次是 PR #124，正式站该项目正在运行 `v1`，在投稿仓库根目录按上节核对提交号后，用下面的命令登记，再按提示输入原交付目录和新的 `v2` 目录。
+
+```bash
+TOOLS="$HOME/.local/share/listening-submit"
+read -r -p '站长私下提供的服务账号名 ' SERVICE_USER
+"$TOOLS/.venv/bin/python" -IB "$TOOLS/scripts/submit_project.py" --service-user "$SERVICE_USER" --project voice-match --pr 124 --version v2 --replace-version v1
+```
+
+`--version` 是新版本，`--replace-version` 是你确认要替换的**正式站当前项目版本**，与 Git 提交号、PR 编号无关。当前版本不确定时先向维护者核实。版本不匹配时，系统会阻止替换。若有人先发布了别的版本，请重新核对当前版和旧答卷安排。
+
+### 审查期间又修改了页面
+
+收到修改意见后，向同一个分支提交修复。若主线上有新提交，先在项目分支运行 `git fetch upstream` 和 `git merge upstream/main`，解决冲突、复测并推送。**每次推送改变了提交号，都要重新运行第 6 节的登记命令**，沿用原 PR 编号。若题单还没准备好，保留草稿即可。
+
+## 7. 确认审查、发布和正式访问
+
+| 看到的进度 | 系统正在做什么 | 你需要做什么 |
+| --- | --- | --- |
+| PR 的 `workbench-ci` | GitHub 用合成材料运行测试 | 若提示需要批准工作流，联系维护者。失败时打开测试日志 |
+| `workbench-review` 等待中 | 节点核对授权，调用 Codex 独立审查两次。双审通过后仍暂时显示 `pending`，等待私有数据 | 如果审查失败，打开详情看修改意见。若仍在等待，查看下方数据状态 |
+| `workbench-data` | 节点复核当前 PR、自助授权和私有申请，核验并复制清单与音频。公开状态只含通用结论和核验标识，不含私有路径 | 保留材料和读取权限，检查 PR 编号和提交号。见[排查清单](docs/publishing.md) |
+| `workbench-data` 通过，`workbench-review` 随后通过 | 节点向主线工作流重新提交双审报告和数据就绪状态。主线核对通过后，审核检查才转绿 | 等节点后续轮询复核并合并。无需重发申请或请求人工批准 |
+| GitHub 显示 Merged | 节点将本次改动合成一次主线提交。主线测试通过后，部署服务在独立端口演练、备份并切换 | 等待部署后从正式入口验证项目 |
+| 正式站能打开项目 | 已授权的参与者可使用相应功能 | 核对项目标题、题量、音频和访问范围，再分发链接 |
+
+GitHub 分支保护要求 `workbench-ci` 和 `workbench-review`。外部自助项目的数据校验包含在审核条件中，`workbench-data` 帮你判断等在哪一步。只认可本 PR 及当前主线、投稿提交对应的最新有效状态，失败或过期后不能凭旧的绿色状态合并。审查和部署各有定时器，通常在上一轮结束约十分钟后检查。流程可能跨越多轮。项目不会因为生成申请或收到绿色状态就立即公开。详情见[自动审查与合并](docs/automation.md)。
+
+拿到正式 HTTPS 站点地址后，在末尾加 `/#project=voice-match`。用获准的身份登录验证，公网实验还要从校外网络实测。访问码经私有渠道单独发放，自助发布不会自动发码。不要为测试写入正式答卷。
+
+**例外情况**　若你只想交页面代码、缺少 node2 可读的私有目录、需要变更参与人群，或项目已经由维护者手工管理，请参照[发布示例](docs/publishing.md)第 5 节与维护者协调。维护者见[站点管理手册](docs/owner-guide.md)。
