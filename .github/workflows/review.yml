@@ -22,6 +22,9 @@ on:
         type: choice
         required: true
         options: [local, codex]
+      data_check:
+        description: Require owner attestation for a managed study even when submitted by the owner
+        type: string
       primary:
         description: Primary JSON report in local mode
         type: string

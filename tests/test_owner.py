@@ -65,6 +65,18 @@ class OwnerTest(unittest.TestCase):
             owner.manage(self.state, argparse.Namespace(command=command, **kwargs))
         return owner.load(self.config)
 
+    def test_roles_frozen_for_pre_migration_rollback(self):
+        self.initialize()
+        cfg = owner.load(self.state / "deploy.json")
+        release = (self.state / "current").resolve()
+        self.assertIn("manual", owner.publishing.check_snapshot(cfg, release))
+        write(
+            self.manual.parent / "credentials.json",
+            {"codes": [dict(id="a", role="annotator"), dict(id="b", role="developer")]},
+        )
+        self.assertEqual(owner.publishing.check_snapshot(cfg, release), {})
+        self.assertEqual(owner.load(self.snapshot), owner.load(self.manual))
+
     def test_empty_legacy_install_creates_private_mapping(self):
         self.manual.unlink()
         write(self.snapshot, {})
@@ -158,6 +170,13 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(self.manage("resume", project="voice-match"), cfg)
         with self.assertRaises(SystemExit):
             self.manage("grant", **self.args)
+
+    def test_grant_rejects_plain_group_permissions(self):
+        before = self.initialize()
+        self.inbox.chmod(0o750)
+        with self.assertRaises(ValueError):
+            self.manage("grant", **self.args)
+        self.assertEqual(owner.load(self.config), before)
 
     def test_resume_rejects_role_swap_with_same_set_of_roles(self):
         self.initialize()

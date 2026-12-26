@@ -4,11 +4,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 import wave
 
 from ops import intake
+
+
+def acl(path, *uids, group=0, default=False):
+    # Build the Linux format used by setfacl, without requiring the utility on CI.
+    mask = 5 if path.is_dir() else 4
+    entries = [(1, mask | 2, -1), *((2, 5, uid) for uid in uids), (4, group, -1), (16, mask, -1), (32, 0, -1)]
+    raw = struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *entry) for entry in entries)
+    os.setxattr(path, "system.posix_acl_default" if default else "system.posix_acl_access", raw)
 
 
 class IntakeTests(unittest.TestCase):
@@ -113,6 +123,20 @@ class IntakeTests(unittest.TestCase):
         self.bind()
         self.wav.write_bytes(self.wav.read_bytes() + b"changed")
         self.rejected()
+
+    def test_only_owner_and_exact_service_may_read(self):
+        inbox = self.args["inbox"]
+        service = os.getuid() + 10000
+        for path in (inbox, self.request, self.root, self.audio, self.manifest, self.wav):
+            acl(path, service)
+        with patch.object(os, "getuid", return_value=service):
+            self.rejected()  # no default ACL for fresh requests
+            acl(inbox, service, default=True)
+            for users, group in [([service], 4), ([service + 1], 0), ([service, service + 1], 0)]:
+                acl(self.wav, *users, group=group)
+                self.rejected()
+            acl(self.wav, service)
+            self.assertEqual(intake.freeze(**self.args)["count"], 1)
 
     def test_bad_paths_links_permissions_and_fifo(self):
         for path in ["../a.wav", "/audio/a.wav", "音频//a.WAV", "音频/./a.WAV", "音频/../音频/a.WAV"]:

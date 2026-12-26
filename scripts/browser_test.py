@@ -228,6 +228,15 @@ def checks(browser, base, codes):
     assert item["locked"]["features"] == ["持续音", "人声"]
     assert item["locked"]["region"] == {"track": item["tracks"][0]["id"], "start": 0.1, "end": 0.66}
 
+    # Keep a queued callback from the first real channel for a post-switch replay.
+    # open_project calls page.goto with a different query string. Capture
+    # only channels created in the resulting custom document.
+    page.add_init_script("""if (window === top && location.search === '?test=custom') {
+      const Channel = window.MessageChannel;
+      window.MessageChannel = class extends Channel {
+        constructor() { super(); window.firstPort ??= this.port1; }
+      };
+    }""")
     open_project("custom")
     frame = page.frame_locator("#project-fields iframe")
     button = frame.get_by_role("button", name="几步远")
@@ -239,6 +248,10 @@ def checks(browser, base, codes):
       for (const read of [() => parent.document, () => parent.document.cookie, () => document.cookie]) {
         try { read(); return false; } catch (e) { if (e.name !== 'SecurityError') return false; }
       }
+      const image = new Image();
+      const blocked = new Promise(resolve => { image.onerror = () => resolve(true); image.onload = () => resolve(false); });
+      image.src = 'https://probe.invalid/pixel';
+      if (!await blocked) return false;
       try { await fetch("https://probe.invalid/check", {mode: "no-cors"}); return false; }
       catch (e) { return e.name === 'TypeError'; }
     }""")
@@ -274,9 +287,37 @@ def checks(browser, base, codes):
     expect(page.locator("#project-status")).to_contain_text("同步")
     saved = page.request.get(items + "1").json()
     assert not saved["done"] and saved["draft"] == {"distance": 3}
+    button.evaluate("() => workbench.submit({distance: 3})")
+    expect(page.locator("#project-status")).to_contain_text("点击下方按钮")
+    assert not page.request.get(items + "1").json()["done"]
+    page.evaluate("() => { window.late = firstPort.onmessage; }")
     page.click("#project-next")
     expect(page.locator("#project-current")).to_have_text("第 2 / 3 题")
-    assert page.request.get(base + "/api/projects/custom/items/1").json()["locked"]["distance"] == 3
+    expect(button).to_be_disabled()
+    play_all(page, 1)
+    button.click()
+    page.evaluate(
+        """track => {
+      window.late({data: {type:'play', value:track}});
+      window.late({data: {type:'draft', value:{distance:5}}});
+      window.late({data: {type:'submit', value:{distance:4}}});
+    }""",
+        other,
+    )
+    expect(page.locator("#project-tracks audio")).to_have_js_property("paused", True)
+    page.click("#project-save")
+    expect(page.locator("#project-status")).to_contain_text("同步")
+    assert page.request.get(items + "1").json()["locked"]["distance"] == 3
+    second = page.request.get(items + "2").json()
+    assert second["draft"] == {"distance": 3} and not second["done"]
+    # The host's default-src 'self' also restricts frame navigation. Abort at
+    # the browser boundary even on regression. No request may reach the route.
+    page.evaluate("""() => document.addEventListener('securitypolicyviolation', event => {
+      if (event.effectiveDirective === 'frame-src') window.blockedFrame = true;
+    })""")
+    button.evaluate("() => { location.href = 'https://probe.invalid/navigate'; }")
+    page.wait_for_function("window.blockedFrame === true")
+    assert not requests
 
     dialect_checks(page, base)
     page.click("#logout")

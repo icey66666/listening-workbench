@@ -31,6 +31,7 @@ class ReviewIntakeTests(unittest.TestCase):
         self.prepare = self.enterContext(patch.object(review.publishing, "prepare", return_value=self.proof))
         self.mergeable = "clean"
         self.ci_success = True
+        self.data = []
         self.reviews = 2
         self.local.api.side_effect = self.reply
         review.run_once(self.cfg)
@@ -38,7 +39,10 @@ class ReviewIntakeTests(unittest.TestCase):
 
     def reply(self, repo, path, method="GET", payload=None):
         response = self.local.reply(repo, path, method, payload)
+        if method == "POST" and path == f"/statuses/{fixture.HEAD}":
+            self.data.insert(0, dict(payload, creator={"login": "owner"}))
         if "/statuses?" in path:
+            response.extend(self.data)
             response[0]["description"] = f"{self.reviews} review(s) passed against {fixture.BASE[:12]}"
         if path == "/pulls/12":
             return dict(response, mergeable_state=self.mergeable)
@@ -47,7 +51,10 @@ class ReviewIntakeTests(unittest.TestCase):
         if method == "PUT":
             record = self.record()
             self.assertEqual(record["stage"], "merge-requested")
-            self.assertEqual(record["publication"], self.proof)
+            if record["data_mode"] == "frozen":
+                self.assertEqual(record["publication"], self.proof)
+            else:
+                self.assertNotIn("publication", record)
             return dict(response, sha="d" * 40)
         return response
 
@@ -56,7 +63,7 @@ class ReviewIntakeTests(unittest.TestCase):
 
     def signals(self):
         return [
-            body["state"] if method == "POST" and body["context"] == "workbench-data" else method
+            body["state"] if method == "POST" and body.get("context") == "workbench-data" else method
             for method, _, body in self.local.events
         ]
 
@@ -167,7 +174,7 @@ class ReviewIntakeTests(unittest.TestCase):
         )
         statuses = []
 
-        signals = []
+        signals = self.data
 
         def actions_api(path, data=None):
             if "/statuses?" in path:
@@ -180,12 +187,10 @@ class ReviewIntakeTests(unittest.TestCase):
 
         def node_api(repo, path, method="GET", payload=None):
             if "/statuses?" in path:
-                return [statuses[-1]]
+                return [statuses[-1], *signals]
             if method == "POST" and path.endswith("dispatches"):
                 self.assertEqual(payload["inputs"]["secondary"], dispatch["secondary"])
                 return None
-            if method == "POST":
-                signals.insert(0, dict(payload, creator={"login": "owner"}))
             return self.reply(repo, path, method, payload)
 
         self.enterContext(patch.object(review.gate, "api", side_effect=actions_api))
@@ -209,8 +214,87 @@ class ReviewIntakeTests(unittest.TestCase):
                 self.assertEqual(self.prepare.call_count, int(accept))
         review.gate.actions("plan")
         self.assertEqual(statuses[-1]["state"], "success")
-        review.try_merge(self.cfg, pr, self.local.state, self.record())
-        self.assertEqual(self.signals(), ["success", "PUT"])
+        # The Actions gate independently expires an old success even when the
+        # review machine was offline and never got to post its revocation.
+        with patch.object(
+            review.gate.time, "time", return_value=self.record()["created"] + 3 * review.gate.DAY
+        ):
+            review.gate.actions("plan")
+            self.assertEqual(statuses[-1]["state"], "pending")
+            review.try_merge(self.cfg, pr, self.local.state, self.record())
+        self.assertEqual(self.signals(), ["success", "failure"])
+        self.assertEqual(self.record()["stage"], "expired")
+
+        # Simulate a fresh registration, and legacy projects before/after
+        # enabling private data intake. All three pass through Actions twice.
+        for config, mode in (
+            (self.cfg, "frozen"),
+            (dict(self.local.cfg, authors={"123": ["*"]}), "legacy"),
+            (dict(self.local.cfg, publish={"projects": {}}), "legacy"),
+            (dict(self.local.cfg, authors={"123": ["*"]}, publish={"projects": {}}), "legacy"),
+        ):
+            self.local.state.unlink()
+            self.local.events.clear()
+            signals.clear()
+            self.local.api.side_effect = self.reply
+            review.run_once(config)
+            dispatch = self.local.events.pop()[2]["inputs"]
+            self.assertIn("secondary", dispatch)
+            self.local.api.side_effect = node_api
+            event.write_text(json.dumps({"inputs": dispatch}))
+            review.gate.actions("plan")
+            self.assertEqual(statuses[-1]["state"], "pending")
+            review.try_merge(config, pr, self.local.state, self.record())
+            self.assertEqual(self.signals(), ["success"])
+            self.assertIn(f" {mode} until ", signals[0]["description"])
+            review.gate.actions("plan")
+            self.assertEqual(statuses[-1]["state"], "success")
+            review.try_merge(config, pr, self.local.state, self.record())
+            self.assertEqual(self.signals(), ["success", "PUT"])
+        self.assertEqual(self.prepare.call_count, 2)
+
+    def test_legacy_manual_review_still_attests_to_existing_grant(self):
+        self.local.state.unlink()
+        with patch.dict(fixture.PR, user={"login": "contributor", "id": 123}):
+            review.run_once(dict(self.local.cfg, auto_merge=False))
+        self.assertEqual(self.record()["stage"], "dispatched")
+        self.assertEqual(self.signals(), ["success", "POST"])
+        self.assertIn(" legacy until ", self.data[0]["description"])
+        self.prepare.assert_not_called()
+
+    def test_changed_data_status_requires_new_owner_proof(self):
+        self.recheck.side_effect = lambda *_: setattr(self, "ci_success", False)
+        review.run_once(self.cfg)
+        self.ci_success = True
+        self.recheck.side_effect = None
+        original = self.data[0]
+        other = dict(original, description=original["description"].replace("PR-12", "PR-13"))
+        self.data.insert(0, other)
+        self.assertFalse(review.verified(fixture.REPO, fixture.PR, reviews=2))
+        review.run_once(self.cfg)
+        self.assertEqual(self.data[0], original)
+        self.assertNotIn("PUT", self.signals())
+        self.data.insert(0, other)
+        with patch.object(review.time, "time", return_value=self.record()["created"] + 2 * review.gate.DAY):
+            review.run_once(self.cfg)
+        self.assertEqual(self.data[0], other)
+        self.assertEqual(self.record()["stage"], "expired")
+        self.assertNotIn("PUT", self.signals())
+
+    def test_status_replaced_during_final_pr_read_stops_merge(self):
+        def replace(repo, path, method="GET", payload=None):
+            result = self.reply(repo, path, method, payload)
+            if path == "/pulls/12" and self.data and self.reads == 1:
+                self.data.insert(0, dict(self.data[0], creator={"login": "stranger"}))
+            if path == "/pulls/12" and self.data:
+                self.reads += 1
+            return result
+
+        self.reads = 0
+        self.local.api.side_effect = replace
+        review.run_once(self.cfg)
+        self.assertEqual(self.reads, 2)
+        self.assertEqual(self.signals(), ["success"])
 
     def test_switch_in_progress_prevents_automerge(self):
         with (self.cfg["state"].parent / "deploy.lock").open("a") as f:

@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -183,8 +184,27 @@ def mode_for(event_name, event, actor, owner, enabled):
     return mode
 
 
-def data_result(number, base):
-    return f"Verified data for PR-{number} against {base}"
+DAY = 86400
+
+
+def data_result(number, base, head, mode, until):
+    return f"PR-{number} {base}..{head} {mode} until {until}"
+
+
+def valid_data(rows, owner, number, base, head, expected=None):
+    # Status contexts are shared across PRs on the same commit. Never fall
+    # back to an older success. A copied status cannot extend its deadline.
+    row = next((s for s in rows if s["context"] == "workbench-data"), None)
+    if not row or row["state"] != "success" or row["creator"]["login"] != owner:
+        return False
+    message = row.get("description") or ""
+    match = re.search(r" (legacy|frozen) until ([0-9]{10})$", message)
+    return bool(
+        match
+        and 0 < int(match[2]) - time.time() <= DAY
+        and message == data_result(number, base, head, match[1], match[2])
+        and (expected is None or expected == message)
+    )
 
 
 def waiting(base):
@@ -210,13 +230,7 @@ def publish(number, base, head, rounds, texts, private=False):
     check_pr(api(f"/pulls/{number}"), os.environ["GITHUB_REPOSITORY"], base, head)
     if approved and private:
         rows = api(f"/commits/{head}/statuses?per_page=100")
-        data = next((s for s in rows if s["context"] == "workbench-data"), None)
-        if not (
-            data
-            and data["creator"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
-            and data["state"] == "success"
-            and data["description"] == data_result(number, base)
-        ):
+        if not valid_data(rows, os.environ["GITHUB_REPOSITORY_OWNER"], number, base, head):
             status(head, "pending", waiting(base))
             return
     status(
@@ -243,7 +257,8 @@ def actions(command):
     pr = api(f"/pulls/{number}")
     check_pr(pr, repo, base, head)
     external = env.get("WORKBENCH_PRIVATE_DATA") == "true" and pr["user"]["login"] != owner
-    need(not external or mode == "local", "External studies require node-side review")
+    private = external or args.get("data_check") == "required"
+    need(not private or mode == "local", "External studies require node-side review")
     if command == "finish":
         rounds = int(env["ROUNDS"])
         need(mode == "codex", "Not a hosted review")
@@ -254,12 +269,12 @@ def actions(command):
         return
     status(head, "pending", "Validating the exact base and head revisions")
     project, _ = patch(number, base, head)
-    rounds = 1 if project and not external else 2
+    rounds = 1 if project and not private else 2
     if mode == "local":
         texts = [args["primary"]]
         if args.get("secondary"):
             texts.append(args["secondary"])
-        publish(number, base, head, rounds, texts, private=bool(external and project))
+        publish(number, base, head, rounds, texts, private=bool(private and project))
         return
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"pr={number}\nbase={base}\nhead={head}\nrounds={rounds}\n")

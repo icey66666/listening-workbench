@@ -16,7 +16,7 @@ PR = {
     "number": 12,
     "state": "open",
     "draft": False,
-    "user": {"id": 123},
+    "user": {"id": 123, "login": "owner"},
     "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}},
     "head": {"sha": HEAD},
     "mergeable": True,

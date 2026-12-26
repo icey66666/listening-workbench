@@ -13,7 +13,7 @@ from audit import gate
 from core.projects import load_project
 from ops import publishing, deploy
 from run import lines, sample, write
-from scripts import submit_project
+from hashlib import sha256
 
 TRUSTED = Path(__file__).resolve().parents[1]
 REPO = "example/workbench"
@@ -38,11 +38,11 @@ class PublishingTests(unittest.TestCase):
         for path in (self.code, self.inbox, self.state, self.records, self.snapshots, vault, runtime):
             path.mkdir(mode=0o700)
         (self.state / "current").symlink_to(TRUSTED)
-        self.enterContext(patch.object(submit_project, "ROOT", self.code))
         self.git("init", "-q", "-b", "main")
         self.git("commit", "--allow-empty", "-qm", "Base")
         self.base = self.git("rev-parse", "HEAD")
         self.settings = dict(state=str(self.state), repo=REPO, runtime=str(runtime), publisher=True)
+        self.settings["legacy_roles"] = dict(dev="developer", rate="annotator")
         write(self.state / "deploy.json", self.settings)
         grants = {}
         for uid, slug in (("11", "first"), ("22", "second")):
@@ -95,6 +95,28 @@ class PublishingTests(unittest.TestCase):
         url = f"https://github.com/{REPO}.git"
         return gate.git(*(self.code.as_uri() if x == url else x for x in args))
 
+    def deliver(self, slug, number, data, version="v1", previous=None):
+        # Write the private wire format directly. Even a modified client must
+        # have its complete payload validated independently by the receiver.
+        head = self.git("rev-parse", "HEAD")
+        digest = sha256((data / "manifest.jsonl").read_bytes())
+        digest.update(sha256((data / "a.wav").read_bytes()).hexdigest().encode())
+        out = data.parent / f"PR-{number}-{head}.json"
+        write(
+            out,
+            dict(
+                project=slug,
+                pr=number,
+                head=head,
+                data=data.name,
+                version=version,
+                count=1,
+                digest=digest.hexdigest(),
+                **({"replace_version": previous} if previous else {}),
+            ),
+        )
+        out.chmod(0o600)
+
     def request(self, slug="first", number=12, template="single"):
         base = self.git("rev-parse", "HEAD")
         page = self.code / "evaluations" / slug
@@ -111,8 +133,7 @@ class PublishingTests(unittest.TestCase):
         lines(data / "manifest.jsonl", [dict(id="q", tracks=[dict(id="t", role="target", path="a.wav")])])
         for p in data.iterdir():
             p.chmod(0o600)
-        with patch("builtins.print"):
-            submit_project.submit(slug, number, data.parent, data, "v1")
+        self.deliver(slug, number, data)
         return dict(
             pr=number,
             project=slug,
@@ -150,7 +171,7 @@ class PublishingTests(unittest.TestCase):
         self.merge(self.request("second", 13))
         bindings = self.compose()
         self.assertEqual(set(bindings), {"manual", "first", "second"})
-        self.assertEqual(bindings["manual"], self.manual["manual"])
+        self.assertEqual(bindings["manual"], dict(self.manual["manual"], roles=dict(dev="developer")))
         self.assertNotEqual(bindings["first"]["root"], bindings["second"]["root"])
         self.assertEqual(len(load_project(self.code, "first", bindings["first"])["items"]), 1)
         current = self.git("rev-parse", "HEAD")
@@ -216,7 +237,7 @@ class PublishingTests(unittest.TestCase):
     def test_live_revocation_applies_to_manual_and_private_projects(self):
         self.merge(self.request())
         mapping = self.compose()
-        mapping["manual"]["codes"] = ["dev", "rate"]
+        mapping["manual"].update(codes=["dev", "rate"], roles=self.settings["legacy_roles"])
         current = publishing.restricted(self.settings, mapping)
         self.assertEqual(current["manual"]["codes"], ["dev"])
         credentials = Path(self.settings["runtime"]) / "credentials.json"
@@ -226,6 +247,59 @@ class PublishingTests(unittest.TestCase):
         self.assertIn("manual", narrowed)
         with self.assertRaises(ValueError):
             publishing.restricted(dict(self.settings, publisher=False), mapping)
+
+    def test_pending_manual_scope_and_vault_alias_are_checked_on_restart(self):
+        self.merge(self.request())
+        before = self.compose()
+        alias = self.inbox / "alias"
+        alias.symlink_to(before["first"]["root"])
+        spec = self.manual["manual"]
+        for update in [dict(codes="developer"), dict(listener_visible="false"), dict(root=str(alias))]:
+            write(Path(self.settings["runtime"]) / "projects.json", {"manual": spec | update})
+            with self.assertRaises(ValueError):
+                publishing.restricted(self.settings, before)
+            with self.assertRaises(ValueError):
+                self.compose()
+        write(Path(self.settings["runtime"]) / "projects.json", self.manual)
+        with self.assertRaises(ValueError):
+            publishing.restricted(self.settings, {"second": before["first"]})
+
+    def activate(self, receipt):
+        proof = publishing.load(receipt)["publication"]
+        with closing(sqlite3.connect(Path(self.settings["runtime"]) / "workbench.sqlite3")) as db:
+            db.execute("INSERT INTO project_versions VALUES('first','v1',?)", (proof["fingerprint"],))
+            db.commit()
+
+    def test_temporary_revocation_preserves_frozen_version(self):
+        receipt = self.merge(self.request())
+        saved = self.compose()
+        self.activate(receipt)
+        current = self.git("rev-parse", "HEAD")
+        self.snapshot(current, saved)
+        path = Path(self.settings["runtime"]) / "credentials.json"
+        original = publishing.load(path)
+        for credentials in [dict(codes=[]), original]:
+            write(path, credentials)
+            self.git("commit", "--allow-empty", "-qm", "Later")
+            new = self.compose(current)
+            self.assertEqual(new, saved)
+            self.assertEqual(bool(publishing.restricted(self.settings, new)), bool(credentials["codes"]))
+            current = self.git("rev-parse", "HEAD")
+            self.snapshot(current, new)
+
+    def test_legacy_role_cannot_change_after_startup(self):
+        from flask import Flask
+        from ops.serve import legacy_guard
+
+        app = Flask(__name__)
+        app.secret_key = os.urandom(24)
+        app.get("/api/projects/manual/export")(lambda: "allowed")
+        legacy_guard(app, self.settings, self.manual)
+        client = app.test_client()
+        for role, status in [("developer", 200), ("annotator", 403)]:
+            with client.session_transaction() as session:
+                session.update(credential_id="dev", role=role)
+            self.assertEqual(client.get("/api/projects/manual/export").status_code, status)
 
     def test_replacement_requires_explicit_previous_version(self):
         record = self.request()
@@ -244,7 +318,7 @@ class PublishingTests(unittest.TestCase):
         rule["codes"].extend(["observer", "other"])
         rule["listener_visible"] = True
         write(self.state / "review.json", self.cfg)
-        self.merge(self.request())
+        receipt = self.merge(self.request())
         current = self.git("rev-parse", "HEAD")
         old = self.compose()
         self.snapshot(current, old)
@@ -260,9 +334,11 @@ class PublishingTests(unittest.TestCase):
         )
         write(self.state / "review.json", self.cfg)
         with self.assertRaises(ValueError):
-            publishing.check_snapshot(self.settings, self.state / current)
+            publishing.check_snapshot(self.settings, self.state / current, activating=True)
+        self.activate(receipt)
+        updated = publishing.check_snapshot(self.settings, self.state / current)["first"]
         self.git("commit", "--allow-empty", "-qm", "Later")
-        updated = self.compose(current)["first"]
+        self.assertEqual(self.compose(current), old)
         self.assertEqual(updated["codes"], ["dev", "rate"])
         self.assertFalse(updated["listener_visible"])
         self.assertEqual(updated["root"], old["first"]["root"])
@@ -293,7 +369,7 @@ class PublishingTests(unittest.TestCase):
             patch.object(deploy, "healthy", probe),
         ):
             with self.assertRaisesRegex(RuntimeError, "simulated startup failure"):
-                deploy.deploy(self.settings, new)
+                deploy.deploy(self.settings, new, rehearsed=publishing.restricted(self.settings, old))
         self.assertEqual(seen, [new.name, current])
         self.assertEqual((self.state / "current").resolve(), previous)
         self.assertEqual(publishing.load(self.snapshots / (current + ".json")), old)
@@ -313,8 +389,7 @@ class PublishingTests(unittest.TestCase):
             self.git("commit", "-qam", version)
             head = self.git("rev-parse", "HEAD")
             self.git("update-ref", f"refs/pull/{pr}/head", head)
-            with patch("builtins.print"):
-                submit_project.submit("first", pr, data.parent, data, version, replace_version=f"v{n - 1}")
+            self.deliver("first", pr, data, version, f"v{n - 1}")
             record = dict(project="first", repo=REPO, uid="11", head=head, base=base, pr=pr)
             receipt = publishing.load(self.merge(record))
             expected = self.compose(sha1)
@@ -327,6 +402,12 @@ class PublishingTests(unittest.TestCase):
                 )
                 db.commit()
             self.assertEqual(self.compose(sha1), expected)
+        self.cfg["publish"]["projects"]["first"].update(
+            enabled=False, codes=["rate"], roles={"rate": "annotator"}
+        )
+        write(self.state / "review.json", self.cfg)
+        self.assertEqual(self.compose(sha1), expected)
+        self.assertEqual(publishing.restricted(self.settings, expected)["first"]["codes"], ["rate"])
         with closing(sqlite3.connect(database)) as db:
             db.execute("UPDATE project_versions SET fingerprint='different' WHERE version='v2'")
             db.commit()
@@ -363,8 +444,9 @@ class PublishingTests(unittest.TestCase):
         row = publishing.load(manifest)
         row["steps"] = [dict(listen=[], fields=[dict(id="other", kind="text", label="Other")])]
         lines(manifest, [row])
-        with self.assertRaises(submit_project.RequestError):
-            submit_project.submit("first", 12, manifest.parent.parent, manifest.parent, "v1")
+        self.deliver("first", 12, manifest.parent)
+        with self.assertRaises(ValueError):
+            publishing.prepare(self.cfg, record, self.fetch)
         spec = dict(root=str(manifest.parent), codes=["dev"], version="v1")
         with self.assertRaises(ValueError):
             publishing.validate(TRUSTED, self.code, "first", spec, 1)

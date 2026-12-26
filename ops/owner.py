@@ -114,7 +114,11 @@ def initialize(state, cfg, settings, publish):
         )
     else:
         need("publish" not in cfg and not settings.get("publisher"), "请勿重复初始化")
-    check_manual(state, Path(settings["runtime"]))
+    runtime = Path(settings["runtime"])
+    check_manual(state, runtime)
+    roles = publishing.credentials(runtime)
+    for spec in manual_bindings(runtime / "projects.json").values():
+        publishing.pin(spec, roles)
     if settings.get("publisher") is True:
         need("publish" in cfg, "请核对两份配置")
         backup.unlink()
@@ -125,7 +129,7 @@ def initialize(state, cfg, settings, publish):
     try:
         sync_directory(state)
         write(review, cfg | {"publish": publish})
-        write(deploy, settings | {"publisher": True})
+        write(deploy, settings | {"publisher": True, "legacy_roles": roles})
     except BaseException:
         if load(deploy).get("publisher") is not True:
             if backup.samefile(review):
@@ -203,7 +207,10 @@ def grant(state, cfg, settings, args, inbox):
     need(source.is_absolute() and str(source) == inbox, "请填写规范的绝对路径")
     with intake.directory(None, intake.parts(inbox[1:]), uid) as directory:
         info = os.fstat(directory)
-        need(not info.st_mode & 0o007 and not os.access(source, os.W_OK), "交付目录应只允许服务读取")
+        need(
+            intake.reader(directory, info, default=True) == os.getuid() and not os.access(source, os.W_OK),
+            "交付目录须通过默认 ACL 单独授权服务只读",
+        )
     need(synced(state, cfg["repo"]), "请等本次主线版本上线再开通项目")
     author = github_id(args.github)
     rule = dict(

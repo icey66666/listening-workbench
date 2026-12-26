@@ -14,6 +14,30 @@ if not __package__:
 from ops import publishing
 
 
+def legacy_guard(app, cfg, effective):
+    # Old loaders reject a roles key. Protect these sessions if credentials
+    # change while a pre-migration release is running after rollback.
+    from flask import abort, request, session
+
+    pinned = {
+        code: cfg["legacy_roles"][code]
+        for spec in effective.values()
+        if "roles" not in spec
+        for code in spec["codes"]
+    }
+    if pinned:
+
+        @app.before_request
+        def verify_role():
+            code = session.get("credential_id")
+            if (
+                code in pinned
+                and session.get("role") != pinned[code]
+                and request.path not in ("/api/login", "/api/logout")
+            ):
+                abort(403)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
@@ -37,6 +61,7 @@ def main():
     from waitress import serve
 
     with ExitStack() as stack:
+        effective = {}
         if not options.stage and managed and release.name != "legacy":
             # A previous release might grant a now-revoked role. Always narrow
             # the effective view at process startup without rewriting history.
@@ -48,6 +73,7 @@ def main():
                 tmp.flush()
                 os.environ["WORKBENCH_BINDINGS"] = tmp.name
         app = create_app(runtime_dir=runtime)
+        legacy_guard(app, cfg, effective)
     if Path(app.extensions["workbench_runtime"]) != runtime:
         raise RuntimeError("Incorrect serving runtime")
     if release.name == "legacy":

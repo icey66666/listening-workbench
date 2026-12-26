@@ -214,6 +214,7 @@ def rehearse(config, cfg, release):
             if (runtime / name).is_file():
                 shutil.copyfile(runtime / name, temp / name)
         frozen = Path(cfg["state"]) / "bindings" / (release.name + ".json")
+        effective = None
         if frozen.exists():
             effective = publishing.restricted(cfg, publishing.load(frozen))
             (temp / "projects.json").write_text(json.dumps(effective), encoding="utf-8")
@@ -282,6 +283,7 @@ def rehearse(config, cfg, release):
                 )
                 require(all(after.get(k, -1) >= n for k, n in before.items()), "Data lost in rehearsal")
                 print("Staging passed", sorted(seen), sorted(regions), len(projects), after, flush=True)
+                return effective
             finally:
                 proc.terminate()
                 try:
@@ -300,9 +302,10 @@ def switch(link, release):
     tmp.replace(link)
 
 
-def deploy(cfg, release, *, rollback=False):
-    if not rollback:
-        publishing.check_snapshot(cfg, release)
+def deploy(cfg, release, *, rollback=False, rehearsed=None):
+    if publishing.configured(cfg) and release.name != "legacy":
+        active = publishing.check_snapshot(cfg, release, activating=True)
+        require(active == rehearsed, "Project permissions changed after rehearsal")
     state = Path(cfg["state"])
     link = state / "current"
     previous = link.resolve(strict=True)
@@ -353,11 +356,9 @@ def main():
         else:
             release = release_for(cfg, args.approve_core)
         if release:
-            if not args.stage_only and not args.rollback:
-                publishing.check_snapshot(cfg, release)
-            rehearse(config, cfg, release)
+            rehearsed = rehearse(config, cfg, release)
             if not args.stage_only:
-                deploy(cfg, release, rollback=args.rollback)
+                deploy(cfg, release, rollback=args.rollback, rehearsed=rehearsed)
 
 
 if __name__ == "__main__":

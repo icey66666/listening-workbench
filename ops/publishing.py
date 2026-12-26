@@ -12,7 +12,7 @@ import sys
 from contextlib import closing
 
 from ops import intake
-from ops.retention import prune, reserve, directory as private
+from ops.retention import claim, prune, records, check_capacity as reserve, directory as private
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 SHA = re.compile("[a-f0-9]{40}")
@@ -24,13 +24,41 @@ def check(value):
 
 
 def load(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=intake.unique)
+
+
+ROLES = ("developer", "annotator", "listener")
+
+
+def credentials(runtime):
+    rows = load(runtime / "credentials.json")["codes"]
+    roles = {c["id"]: c["role"] for c in rows}
+    check(len(roles) == len(rows) and all(v in ROLES for v in roles.values()))
+    return roles
+
+
+def scope(rule, fallback=None):
+    ids = rule["codes"]
+    check(isinstance(ids, list) and len(ids) == len(set(ids)) and all(isinstance(k, str) and k for k in ids))
+    check(type(rule.get("listener_visible", False)) is bool)
+    if "roles" not in rule:
+        check(fallback is not None)
+        return {k: fallback.get(k) for k in ids}
+    roles = rule["roles"]
+    check(isinstance(roles, dict) and roles.keys() == set(ids) and all(v in ROLES for v in roles.values()))
+    return roles
+
+
+def pin(spec, roles):
+    frozen = scope(spec, roles)
+    check(frozen and all(v in ROLES for v in frozen.values()))
+    return frozen
 
 
 def check_codes(runtime, rule):
-    roles = {c["id"]: c["role"] for c in load(runtime / "credentials.json")["codes"]}
+    roles = credentials(runtime)
+    scope(rule, roles)
     ids = rule["codes"]
-    check(isinstance(ids, list) and len(ids) == len(set(ids)))
     expected = {"developer", "annotator"}
     if rule["listener_visible"]:
         expected.add("listener")
@@ -53,52 +81,69 @@ def configured(settings):
     return enabled
 
 
-def restricted(settings, snapshot):
-    """Intersect frozen scopes with current permissions, including after rollback."""
+def outside(spec, vault):
+    root = Path(spec["root"])
+    check(root.is_absolute() and root == root.resolve() and not root.is_relative_to(vault))
+
+
+def restricted(settings, snapshot, *, activating=False):
+    """Only the manual audience is a live ceiling. Paths and versions come from the release."""
     if not configured(settings):
         return snapshot
     state = private(settings["state"])
-    policy = load(state / "review.json")["publish"]
+    cfg = load(state / "review.json")
+    policy = cfg["publish"]
     vault = private(policy["vault"])
     runtime = Path(settings["runtime"])
-    credentials = {c["id"]: c["role"] for c in load(runtime / "credentials.json")["codes"]}
+    live = credentials(runtime)
     manual = load(runtime / "projects.json")
+    projects = policy["projects"]
+    check(isinstance(manual, dict) and not manual.keys() & projects.keys())
+    for rule in manual.values():
+        outside(rule, vault)
+        scope(rule, {})
+    # A directory name alone does not bind a pack to a project. Match the
+    # operator's original receipt, even when replaying a previous release.
+    packs = {
+        r["publication"]["spec"]["root"]: r
+        for _, _, r in records(state / "review-state")
+        if "publication" in r and r["stage"] in ("merged", "merge-requested")
+    }
     effective = {}
     for slug, spec in snapshot.items():
-        managed = Path(spec["root"]).parent == vault
-        if managed:
-            private(spec["root"])
-        rule = (policy["projects"] if managed else manual).get(slug)
-        if not rule:
-            continue
-        ids = [
-            k
-            for k in spec["codes"]
-            if k in rule["codes"]
-            and k in credentials
-            and credentials[k]
-            == spec.get("roles", credentials).get(k)
-            == rule.get("roles", credentials).get(k)
-        ]
+        if slug in projects:
+            check(private(spec["root"]).parent == vault)
+            proof = packs.get(spec["root"])
+            check(proof and proof["project"] == slug and proof["publication"]["spec"] == spec)
+            rule = projects[slug]
+            check(proof["uid"] == rule["author"])
+            if activating:
+                check_activation(cfg, runtime, slug, proof["publication"])
+            frozen = scope(spec)
+            ceiling = scope(rule)
+        else:
+            outside(spec, vault)
+            if slug not in manual:
+                continue
+            rule = manual[slug]
+            frozen = scope(spec, settings.get("legacy_roles"))
+            ceiling = scope(rule, frozen)
+        ids = [k for k in frozen if k in live and live[k] == frozen[k] == ceiling.get(k)]
         if ids:
-            active = {
-                **spec,
-                "codes": ids,
-                "listener_visible": bool(spec.get("listener_visible") and rule.get("listener_visible")),
-            }
-            if "listener_visible" not in spec:
-                active.pop("listener_visible")
+            active = dict(spec, codes=ids)
+            if "listener_visible" in spec:
+                active["listener_visible"] = spec["listener_visible"] and rule.get("listener_visible", False)
             if "roles" in spec:
-                active["roles"] = {k: credentials[k] for k in ids}
+                active["roles"] = {k: live[k] for k in ids}
             effective[slug] = active
     return effective
 
 
-def check_snapshot(settings, release):
-    if configured(settings):
+def check_snapshot(settings, release, *, activating=False):
+    if configured(settings) and release.name != "legacy":
         state = private(settings["state"])
         snapshot = load(state / "bindings" / (release.name + ".json"))
-        check(snapshot == restricted(settings, snapshot))
+        return restricted(settings, snapshot, activating=activating)
 
 
 def recheck(cfg, record):
@@ -170,6 +215,7 @@ def check_version(runtime, slug, version, *, replay=None, required=False):
             check(not required)
         else:
             check(replay is not None and row[0] == replay)
+        return row is not None
 
 
 def validate(trusted, pages, slug, spec, count):
@@ -224,6 +270,7 @@ def prepare(cfg, record, git):
     path = vault / ("wbtemp-" + secrets.token_hex(16))
     path.mkdir(mode=0o700)
     try:
+        claim(path)
         data = intake.freeze(
             inbox=rule["inbox"],
             owner_uid=rule["owner_uid"],
@@ -248,6 +295,7 @@ def prepare(cfg, record, git):
         fingerprint = validate(current, pages, slug, spec, data["count"])
         destination = vault / ("wbpack-" + secrets.token_hex(16))
         (path / "data").rename(destination)
+        claim(destination)
         spec["root"] = str(destination)
         return dict(
             tree=tree,
@@ -293,9 +341,18 @@ def receipt(cfg, slug, commit, git, read_pr):
                 and str(pr["user"]["id"]) == record["uid"]
             ):
                 continue
-        check(authorized(cfg, slug, record["uid"]) == proof["rule"])
+        check(cfg["publish"]["projects"][slug]["author"] == record["uid"] == proof["rule"]["author"])
         return proof
     raise ValueError("Waiting for exact PR publication evidence")
+
+
+def check_activation(cfg, runtime, slug, evidence):
+    spec = evidence["spec"]
+    # Only a previously activated fingerprint may cross a later pause or revocation.
+    if not check_version(runtime, slug, spec["version"], replay=evidence["fingerprint"]):
+        rule = authorized(cfg, slug, evidence["rule"]["author"])
+        check(rule == evidence["rule"])
+        check(all(spec[key] == value for key, value in permissions(runtime, rule).items()))
 
 
 def compose(settings, git, current, sha, release, read_pr):
@@ -309,10 +366,15 @@ def compose(settings, git, current, sha, release, read_pr):
     projects = cfg["publish"]["projects"]
     vault = private(cfg["publish"]["vault"])
     check(isinstance(manual, dict) and not manual.keys() & projects.keys())
+    baseline = credentials(runtime) | settings.get("legacy_roles", {})
+    for slug, spec in manual.items():
+        prior = previous.get(slug, {}).get("roles", {})
+        spec["roles"] = pin(spec, baseline | prior)
     for slug, spec in previous.items():
-        if Path(spec["root"]).parent == vault:
-            check(slug in projects)
+        if slug in projects:
             manual[slug] = spec
+        else:
+            outside(spec, vault)
     for slug in projects:
         check(SLUG.fullmatch(slug))
         directory = "evaluations/" + slug + "/"
@@ -329,11 +391,10 @@ def compose(settings, git, current, sha, release, read_pr):
         evidence = receipt(cfg, slug, latest, git, read_pr)
         spec = evidence["spec"]
         check(private(spec["root"]).parent == vault)
-        check_version(runtime, slug, spec["version"], replay=evidence["fingerprint"])
-        check(all(spec[key] == value for key, value in permissions(runtime, projects[slug]).items()))
         check(
             validate((state / "current").resolve(strict=True), release, slug, spec, evidence["count"])
             == evidence["fingerprint"]
         )
         manual[slug] = spec
-    return restricted(settings, manual)
+    restricted(settings, manual, activating=True)
+    return manual
