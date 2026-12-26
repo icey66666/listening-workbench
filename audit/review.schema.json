@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "base": {"type": "string"},
+    "head": {"type": "string"},
+    "decision": {"type": "string", "enum": ["pass", "changes", "policy"]},
+    "findings": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["base", "head", "decision", "findings"]
+}

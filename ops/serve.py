@@ -1,0 +1,49 @@
+"""Trusted launcher. Run from a private installation outside the git checkout."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("config", type=Path)
+    parser.add_argument("--stage", type=Path, help="isolated runtime")
+    parser.add_argument("--code", type=Path)
+    options = parser.parse_args()
+    cfg = json.loads(options.config.read_text())
+    state = Path(cfg["state"])
+    release = (options.code or state / "current").resolve(strict=True)
+    runtime = (options.stage or Path(cfg["runtime"])).resolve(strict=True)
+    if options.stage and runtime == Path(cfg["runtime"]).resolve():
+        raise SystemExit("Refusing to stage with production storage")
+    os.chdir(release)
+    sys.path.insert(0, str(release))
+    os.environ.update(cfg["settings"], WORKBENCH_RUNTIME=str(runtime), WORKBENCH_RELEASE=release.name)
+    binding = state / "bindings" / (release.name + ".json")
+    if not options.stage and release.name != "legacy":
+        os.environ["WORKBENCH_BINDINGS"] = str(binding.resolve(strict=True))
+    from server import create_app
+    from waitress import serve
+
+    app = create_app(runtime_dir=runtime)
+    if Path(app.extensions["workbench_runtime"]) != runtime:
+        raise RuntimeError("Incorrect serving runtime")
+    if release.name == "legacy":
+
+        @app.get("/api/projects")
+        def legacy_projects():
+            return {"projects": []}
+
+        @app.get("/healthz")
+        def legacy_health():
+            return {"release": "legacy", "status": "ok"}
+
+    listeners = ["127.0.0.1:" + str(cfg["stage_port"])] if options.stage else cfg["listen"]
+    serve(app, listen=" ".join(listeners), threads=12, clear_untrusted_proxy_headers=False)
+
+
+if __name__ == "__main__":
+    main()

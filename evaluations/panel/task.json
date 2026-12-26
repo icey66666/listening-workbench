@@ -1,0 +1,32 @@
+{
+  "title": "候选逐条评分和整体排序",
+  "steps": [
+    {
+      "listen": [
+        "candidate"
+      ],
+      "fields": [
+        {
+          "id": "clarity",
+          "label": "分别给清晰度打分",
+          "kind": "each_scale",
+          "min": 0,
+          "max": 100
+        },
+        {
+          "id": "order",
+          "label": "按自然度从高到低排列",
+          "kind": "rank"
+        },
+        {
+          "id": "comment",
+          "label": "简述原因",
+          "kind": "text",
+          "limit": 500,
+          "optional": true
+        }
+      ]
+    }
+  ],
+  "description": "分别评价四个候选的清晰度，再给出完整偏好顺序。"
+}

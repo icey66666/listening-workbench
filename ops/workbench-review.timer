@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for listening workbench review updates
+
+[Timer]
+OnStartupSec=90
+OnUnitInactiveSec=120
+RandomizedDelaySec=15
+
+[Install]
+WantedBy=timers.target

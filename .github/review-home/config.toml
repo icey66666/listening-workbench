@@ -1,0 +1,7 @@
+# For GitHub-hosted review jobs only. Never take this file from a PR checkout.
+web_search = "disabled"
+
+[features]
+shell_tool = false
+apps = false
+multi_agent = false

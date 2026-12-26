@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>产率复核 · 方言听辨工作台</title>
+    <link rel="stylesheet" href="/static/yield-review.css" />
+    <script defer src="/static/yield-review-metrics.js"></script>
+    <script defer src="/static/yield-review.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar"><a href="/">方言听辨工作台</a><span> / 产率复核</span><span id="account"></span></div>
+    </header>
+    <main>
+      <section id="signin" class="sign panel">
+        <h1>产率复核</h1>
+        <p>使用工作台的开发者访问码查看生产统计、试听落选片段并保存判断。</p>
+        <form id="login">
+          <label
+            >姓名或固定代号<input name="reviewer" autocomplete="username" maxlength="64" required /></label
+          ><label
+            >开发者访问码<input
+              name="passcode"
+              type="password"
+              autocomplete="current-password"
+              required /></label
+          ><button type="submit">登录</button>
+        </form>
+      </section>
+      <p id="message" role="status" aria-live="polite"></p>
+      <div id="content" hidden>
+        <div class="intro">
+          <div>
+            <h1>产率复核</h1>
+            <p id="period"></p>
+          </div>
+          <a class="mutelink" href="/">返回任务大厅</a>
+        </div>
+        <div id="overview" class="overview" aria-label="选择地区"></div>
+        <div class="tabs" aria-label="查看内容">
+          <button type="button" data-tab="metrics">产率诊断</button
+          ><button type="button" data-tab="listening">落选试听</button
+          ><button type="button" data-tab="waves">逐波明细</button>
+        </div>
+        <section id="metrics">
+          <div class="metrics-options">
+            <label
+              >时长单位
+              <select id="unit">
+                <option value="h">小时</option>
+                <option value="s">秒</option>
+              </select></label
+            >
+          </div>
+          <div id="metricsBody"></div>
+        </section>
+        <section id="listening" hidden>
+          <div class="section-title">
+            <h2 id="listenTitle"></h2>
+            <label
+              >筛选环节<select id="sampleFilter">
+                <option value="all">全部</option>
+                <option value="segmentation">未成片</option>
+                <option value="quality">音质</option>
+                <option value="candidate">方言</option>
+              </select></label
+            >
+          </div>
+          <p class="caption">样本按实际拒因挑选。先听片段，再展开依据；每次复核按登录姓名保存。</p>
+          <div class="listen-layout">
+            <div>
+              <p id="reviewProgress" aria-live="polite"></p>
+              <div id="sampleList" class="sample-list"></div>
+            </div>
+            <article class="panel" id="samplePanel"></article>
+          </div>
+        </section>
+        <section id="waves" hidden>
+          <div class="section-title">
+            <h2 id="wavesTitle"></h2>
+            <label>按波次编号筛选<input id="waveFilter" placeholder="例如 18" inputmode="numeric" /></label>
+          </div>
+          <p class="caption">单位为小时。点开单波可查看输入、损失原因和发布分片。波次按实际队列编号排列。</p>
+          <div id="waveTable"></div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

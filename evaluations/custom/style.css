@@ -1,0 +1,48 @@
+* {
+  box-sizing: border-box;
+  font: inherit;
+}
+body {
+  margin: 0;
+  font:
+    15px/1.6 system-ui,
+    sans-serif;
+  color: #193c3a;
+}
+fieldset {
+  border: none;
+  padding: 8px 2px;
+  min-width: 0;
+}
+legend {
+  font-weight: 650;
+}
+.scale {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 8px;
+  margin: 8px 0;
+}
+button {
+  padding: 12px 4px;
+  cursor: pointer;
+  background: #eff6f4;
+  color: inherit;
+  border: 1px solid #b6cec9;
+  border-radius: 10px;
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+button[aria-pressed='true'] {
+  color: white;
+  background: #166257;
+}
+button:focus-visible {
+  outline: 2px solid #af5627;
+}
+output {
+  color: #536767;
+  font-size: 13px;
+}

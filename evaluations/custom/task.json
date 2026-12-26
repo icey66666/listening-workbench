@@ -1,0 +1,21 @@
+{
+  "title": "空间感 · 自定义量表",
+  "renderer": "custom",
+  "steps": [
+    {
+      "listen": [
+        "target"
+      ],
+      "fields": [
+        {
+          "id": "distance",
+          "label": "声音听起来离你有多远？",
+          "kind": "scale",
+          "min": 1,
+          "max": 5
+        }
+      ]
+    }
+  ],
+  "description": "自定义交互示例 · 标记一段声音的远近感。"
+}

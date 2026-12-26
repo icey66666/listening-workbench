@@ -1,0 +1,14 @@
+[Unit]
+Description=Listening Workbench
+After=network.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/listening-workbench
+ExecStart=%h/.local/share/listening-workbench/venv/bin/python -B ops/serve.py deploy.json
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

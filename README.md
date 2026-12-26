@@ -1,0 +1,71 @@
+# Listening Workbench · 语音听测工作台
+
+[![CI](https://github.com/realogisosetsuna/listening-workbench/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/realogisosetsuna/listening-workbench/actions/workflows/ci.yml)
+[贡献指南](CONTRIBUTING.md) · [题目接口](docs/project-api.md) · [自定义页面](docs/custom-page.md) · [PR 审查](docs/automation.md) · [部署](docs/deployment.md)
+
+一套适合科研团队的听测与标注网站。演示自带合成测试音、三类临时访问码和独立 SQLite 数据库。团队成员只需新增自己的评测目录，即可复用任务大厅、播放、草稿保存、进度恢复、权限检查和结果导出。
+
+## 在本地体验
+
+使用 Linux 或 macOS，Python 3.11 或 3.12。安装 FFmpeg、SoX 后可完整测试旧任务的转码和无损音频功能。Windows 可使用 WSL。
+
+```bash
+git clone https://github.com/realogisosetsuna/listening-workbench.git
+cd listening-workbench
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python run.py --dev
+```
+
+打开 [本地工作台](http://127.0.0.1:5000/)，填写一个测试代号，从启动终端复制临时访问码。选择 `annotator` 作答，`developer` 查看统计和导出，或 `listener` 只试听。Ctrl+C 退出后演示数据会被清理。仓库不含任何正式访问码。
+
+## 选择一个接近实验需求的起点
+
+| 项目 | 用来验证 | 本地入口 |
+| --- | --- | --- |
+| [single](evaluations/single/task.json) | 单段音频、评分、单选、文本、可选备注 | [本地体验](http://127.0.0.1:5000/#project=single) |
+| [ab](evaluations/ab/task.json) | 参考音、多候选盲选、平局 | [本地体验](http://127.0.0.1:5000/#project=ab) |
+| [panel](evaluations/panel/task.json) | 多音轨分别打分、偏好排序 | [本地体验](http://127.0.0.1:5000/#project=panel) |
+| [staged](evaluations/staged/task.json) | 先确认初判，再显示描述评分 | [本地体验](http://127.0.0.1:5000/#project=staged) |
+| [custom](evaluations/custom/) | 沙箱内自定义 HTML、CSS 和 JavaScript | [本地体验](http://127.0.0.1:5000/#project=custom) |
+
+```bash
+git switch -c feat/my-listening
+cp -r evaluations/ab evaluations/my-listening
+python run.py --dev --project my-listening
+```
+
+编辑 `evaluations/my-listening/task.json` 后重新启动。若已有授权音频，准备 [私有题目清单](docs/project-api.md)，在命令末尾追加 `--data /path/to/private-directory`。实验代码走 PR，**音频、标准答案、原始标注和服务器映射只留在私有环境**。正式服务只加载明确授权的项目和版本。公开代码不意味着对外公开评测数据。
+
+## 怎样协作
+
+1. 从最新 `main` 创建分支。外部同学先 fork，按 [贡献指南](CONTRIBUTING.md) 提交。可以让本地 Codex 先读 [AGENTS.md](AGENTS.md)。
+2. GitHub 在独立环境运行测试，受信任的审核程序使用主分支规则审核 PR。一个项目内的普通页面变更可由 Codex 审查后自动合并。公共接口等修改需额外复核。自动合并按授权名单启用。
+3. 部署节点只拉取通过检查的主分支。独立数据库和端口验证通过后切换，保留原答卷及可回退版本。新项目需先完成私有音频绑定。详情见 [运维文档](docs/deployment.md)。
+
+## 运行检查
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m playwright install chromium
+python -m unittest discover -v
+python scripts/browser_test.py
+python scripts/check_public.py
+```
+
+浏览器测试自动启动本机临时端口。CI 还会通过 Node.js 检查脚本语法。`check_public.py` 检查 Git 暂存区，请在按路径暂存后再次运行。更多边界见 [安全说明](SECURITY.md)。
+
+## 代码地图
+
+| 位置 | 职责 |
+| --- | --- |
+| [server.py](server.py) · [static/](static/) | Flask 和 Waitress 入口，三类访问码、任务大厅、方言与情感评测 |
+| [core/](core/) | 项目绑定、盲测顺序、条件校验、沙箱、按版本保存与导出 |
+| [evaluations/](evaluations/) | 每个项目的公开任务定义和可选自定义作答区 |
+| [emotion_review.py](emotion_review.py) · [emotion_audio.py](emotion_audio.py) | 已有两阶段情感评测及原采样率播放 |
+| [run.py](run.py) · [scripts/](scripts/) · `test_*.py` | 本地演示、公开文件检查、浏览器和接口回归 |
+| [audit/](audit/) · [.github/workflows/](.github/workflows/) | Codex 审核规范与 GitHub 自动化 |
+| [ops/](ops/) | 独立安装的审核、部署和服务启动程序 |
+
+新项目音频支持单/双声道 16 位 PCM WAV。无前端构建步骤。已有方言与情感任务继续使用原有任务、计时、质检和导出协议，现有 `#task=` 链接保留。新项目使用 `#project=`，提供分步锁定、统计与 JSON 导出。

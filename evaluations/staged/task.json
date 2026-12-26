@@ -1,0 +1,46 @@
+{
+  "title": "先独立判断，再查看提示",
+  "steps": [
+    {
+      "listen": [
+        "target"
+      ],
+      "fields": [
+        {
+          "id": "mood",
+          "label": "初听情感",
+          "kind": "choice",
+          "options": [
+            "高兴",
+            "平静",
+            "生气",
+            "其他"
+          ]
+        },
+        {
+          "id": "level",
+          "label": "情感强度",
+          "kind": "choice",
+          "options": [
+            "弱",
+            "中",
+            "强"
+          ]
+        }
+      ]
+    },
+    {
+      "listen": [],
+      "fields": [
+        {
+          "id": "match",
+          "label": "与描述「语气活泼，带有笑意」的匹配度",
+          "kind": "scale",
+          "min": 1,
+          "max": 5
+        }
+      ]
+    }
+  ],
+  "description": "先确认直觉判断。进入下一步后会揭示新的描述，初判将锁定。"
+}

@@ -1,0 +1,693 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>语音听测 · 任务工作台</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/projects.css" />
+    <script src="/static/emotion.js" defer></script>
+    <script src="/static/sandbox.js" defer></script>
+    <script src="/static/projects.js" defer></script>
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <div id="login-screen" class="login-screen">
+      <section class="login-card">
+        <div class="wordmark"><strong>听辨</strong><span>SPEECH LISTENING LAB</span></div>
+        <p class="eyebrow">让每一次听见，都留下可靠的判断</p>
+        <h1>声音有来处<br />听辨有任务</h1>
+        <p class="login-intro">
+          在这里完成语音听辨、比较与评分。请使用负责人分配的固定代号登录，以便接续上次进度。
+        </p>
+        <form id="login-form">
+          <label for="reviewer">姓名或固定代号</label
+          ><input
+            id="reviewer"
+            autocomplete="username"
+            maxlength="64"
+            placeholder="同一人请保持一致"
+            required
+          />
+          <label for="passcode">访问码</label
+          ><input
+            id="passcode"
+            type="password"
+            autocomplete="current-password"
+            placeholder="由任务负责人提供"
+            required
+          />
+          <button id="login-button" class="primary" type="submit">
+            进入工作台 <span aria-hidden="true">→</span>
+          </button>
+          <p id="login-error" class="error-text" role="alert"></p>
+        </form>
+        <div class="login-roles">
+          <span>开发者 · 管理与审核</span><span>标注者 · 独立听辨</span><span>试听者 · 开放任务</span>
+        </div>
+        <p class="fine-print">任务可能包含随机质检题，请按实际听到的内容独立判断。</p>
+      </section>
+    </div>
+    <div id="app" hidden>
+      <header class="topbar">
+        <button id="brand-home" class="brand quiet" type="button">
+          <strong>听辨</strong><span>语音听测 · 任务工作台</span>
+        </button>
+        <nav class="top-actions" aria-label="工作台导航">
+          <button id="back-hall" class="quiet" type="button">任务大厅</button>
+          <button id="gold-admin" class="quiet developer-only" type="button">质检题库</button>
+          <a class="quiet developer-only" href="/yield-review" hidden>生产产率复核</a>
+          <button id="legacy-open" class="quiet developer-only" type="button">历史标注</button>
+          <span id="role-badge" class="role-badge"></span><span id="reviewer-name" class="identity"></span
+          ><button id="logout" class="quiet" type="button">退出</button>
+        </nav>
+      </header>
+      <main id="main">
+        <div id="global-notice" class="notice" role="status" hidden></div>
+        <section id="task-hall" class="hall">
+          <div class="hall-heading">
+            <div>
+              <p class="eyebrow">LISTEN · ANNOTATE · REFINE</p>
+              <h1>任务大厅</h1>
+              <p id="hall-description" class="muted"></p>
+            </div>
+            <button id="create-task" class="primary developer-only" type="button">＋ 发布新任务</button>
+          </div>
+          <div class="hall-toolbar">
+            <div class="region-tabs" role="group" aria-label="任务范围">
+              <button type="button" data-region="">全部任务</button
+              ><button type="button" data-region="projects" id="project-tab" hidden>听测实验</button
+              ><button type="button" data-region="tianjin">津声 · 天津</button
+              ><button type="button" data-region="shanghai">沪声 · 上海</button
+              ><button type="button" data-region="southwest">川渝</button
+              ><button type="button" data-region="emotion">情感听审</button>
+            </div>
+            <label class="sr-only" for="task-search">搜索任务</label
+            ><input id="task-search" type="search" placeholder="搜索任务名称" autocomplete="off" />
+          </div>
+          <div class="hall-summary">
+            <span id="hall-count">正在加载任务…</span><span>按批次保存 · 断点继续 · 独立判断</span>
+          </div>
+          <div id="task-grid" class="task-grid" aria-live="polite"></div>
+          <div id="hall-empty" class="empty-state" hidden>
+            <span aria-hidden="true">◉</span>
+            <h2>这里还没有开放的任务</h2>
+            <p>可以切换地区，或稍后再来查看。</p>
+          </div>
+        </section>
+        <section id="project-page" aria-labelledby="project-title" hidden>
+          <div class="workspace-heading">
+            <div>
+              <p class="eyebrow">LISTENING LAB / 听测实验</p>
+              <h1 id="project-title" tabindex="-1"></h1>
+              <p id="project-intro" class="muted"></p>
+            </div>
+            <div class="project-tools">
+              <button type="button" id="project-link">复制任务链接</button>
+              <button type="button" id="project-stats" hidden>统计与导出</button>
+            </div>
+          </div>
+          <div class="project-index">
+            <div id="project-current" aria-live="polite"></div>
+            <progress id="project-progress" aria-label="我的完成进度" value="0" max="1"></progress>
+            <span id="project-count"></span>
+          </div>
+          <div id="project-alert" class="notice warning" role="alert" hidden></div>
+          <div class="project-layout">
+            <section class="card project-audio" aria-labelledby="project-listen">
+              <div class="section-heading">
+                <h2 id="project-listen">聆听音频</h2>
+                <span id="project-heard" class="tag"></span>
+              </div>
+              <p id="project-help" class="fine-print"></p>
+              <div id="project-tracks"></div>
+            </section>
+            <section class="card project-answer" aria-labelledby="project-prompt">
+              <div class="section-heading">
+                <h2 id="project-prompt" tabindex="-1">记录听感</h2>
+                <span id="project-status" class="save-status" role="status" aria-live="polite"></span>
+              </div>
+              <div id="project-locked"></div>
+              <p id="project-gate" class="scope-note" role="status"></p>
+              <div id="project-fields"></div>
+              <p id="project-error" class="error-text" role="alert" hidden></p>
+              <div class="project-actions">
+                <button type="button" id="project-prev">← 上一题</button>
+                <button type="button" id="project-save">保存草稿</button>
+                <button type="button" id="project-next" class="primary">下一题 →</button>
+              </div>
+            </section>
+          </div>
+        </section>
+        <section id="workspace-page" class="workspace-page" hidden>
+          <div class="workspace-heading">
+            <div>
+              <p class="eyebrow" id="task-region"></p>
+              <h1 id="task-title"></h1>
+              <p id="task-description" class="muted"></p>
+            </div>
+            <div class="task-progress">
+              <span id="task-progress-label">我的完成进度</span><strong id="task-progress-value">—</strong
+              ><button id="emotion-switch-part" type="button" hidden></button
+              ><button id="task-answers" class="primary" type="button" hidden>维护标准答案</button
+              ><button id="task-stats" class="quiet" type="button">查看任务汇总 ↗</button
+              ><button id="copy-task-link" class="quiet" type="button">复制任务链接</button>
+            </div>
+          </div>
+          <p id="task-scope" class="scope-note"></p>
+          <details id="task-methodology" class="methodology">
+            <summary>任务说明与统计边界</summary>
+            <div id="task-method-content"></div>
+          </details>
+          <div id="draft-warning" class="notice warning" role="alert" hidden></div>
+          <div id="emotion-gate" class="card emotion-gate" hidden></div>
+          <div class="work-layout" id="work-layout">
+            <aside class="sidebar">
+              <div class="section-heading">
+                <h2>这批声音</h2>
+                <span id="list-count" class="count"></span>
+              </div>
+              <label for="scene-filter">场景标签</label
+              ><select id="scene-filter">
+                <option value="">全部场景</option>
+              </select>
+              <p class="fine-print">场景为来源粗分类，听感以实际音频为准。</p>
+              <div id="reviewed-filter-box">
+                <label for="reviewed-filter">我的进度</label
+                ><select id="reviewed-filter">
+                  <option value="all">全部题目</option>
+                  <option value="no">尚未完成</option>
+                  <option value="yes">已经完成</option>
+                </select>
+              </div>
+              <div id="sample-list" class="sample-list" aria-live="polite"></div>
+              <div class="pagination">
+                <button id="prev-page" type="button" aria-label="上一页">←</button
+                ><span id="page-label"></span
+                ><button id="next-page" type="button" aria-label="下一页">→</button>
+              </div>
+            </aside>
+            <section id="workspace" class="workspace" tabindex="-1">
+              <div id="empty-state" class="card empty-state">
+                <h2>没有匹配的音频</h2>
+                <p>请调整场景或完成状态筛选。</p>
+              </div>
+              <div id="sample-workspace" hidden>
+                <section id="emotion-form" class="card" hidden aria-labelledby="emotion-title">
+                  <div class="section-heading">
+                    <div>
+                      <p id="emotion-position" class="eyebrow"></p>
+                      <h2 id="emotion-title"></h2>
+                    </div>
+                    <span id="emotion-save-status" class="save-status" role="status"></span>
+                  </div>
+                  <div id="emotion-players" class="emotion-players"></div>
+                  <div id="listen-navigation" class="sample-navigation">
+                    <button id="listen-previous" type="button">← 上一题</button
+                    ><button id="listen-next" type="button">下一题 →</button>
+                  </div>
+                  <p id="emotion-audio-hint" class="fine-print" role="status"></p>
+                  <div id="emotion-comparison">
+                    <fieldset>
+                      <legend>哪个候选的情感更接近参考？</legend>
+                      <div id="emotion-choice" class="emotion-choices"></div>
+                    </fieldset>
+                    <p class="fine-print">只比较情感。音质、说话内容、说话人和合成痕迹不影响选择。</p>
+                  </div>
+                  <div id="emotion-judgment">
+                    <fieldset>
+                      <legend>主要情感</legend>
+                      <div id="emotion-category" class="emotion-choices"></div>
+                    </fieldset>
+                    <p class="fine-print">
+                      结合语气、语调、音色、语速和内容，选最突出的情感。没有明显倾向选「中性」，七类均不适合或听不准时选「无法判断」。
+                    </p>
+                    <fieldset>
+                      <legend>表达强度</legend>
+                      <div id="emotion-intensity" class="emotion-choices"></div>
+                    </fieldset>
+                    <p class="fine-print">
+                      低为平淡或轻微，中为清楚可辨，高为强烈外露。中性语音表达平淡选低，有明显投入选中。「无法判断」也需选择强度。
+                    </p>
+                    <label class="emotion-issue"
+                      ><input id="emotion-issue" type="checkbox" />音频有问题 <kbd>X</kbd></label
+                    >
+                    <p class="fine-print">多人说话、噪声严重或听不清时勾选，并继续作答。</p>
+                    <div id="emotion-confirm-row" class="save-actions">
+                      <button id="emotion-confirm" type="button" class="primary">
+                        确认并查看描述 <kbd>Enter</kbd>
+                      </button>
+                    </div>
+                    <p id="emotion-lock-note" class="fine-print"></p>
+                    <div id="emotion-descriptions" hidden>
+                      <h3>描述与所听音频有多相符？</h3>
+                      <p>
+                        分别判断情绪、强度和表达方式。描述对场景或说话人的推测与音频矛盾时也应扣分。同一分数可重复使用。
+                      </p>
+                      <details class="methodology">
+                        <summary>查看 1–5 分的评分标准</summary>
+                        <ol>
+                          <li>完全不符。</li>
+                          <li>大部分不符，核心情绪或强度明显不符。</li>
+                          <li>部分相符，方向大致对，有明显遗漏或一处矛盾。</li>
+                          <li>基本相符，核心情绪正确，有小的遗漏或不够精确。</li>
+                          <li>完全相符，情绪、强度和表达方式都与所听一致。</li>
+                        </ol>
+                      </details>
+                      <div id="emotion-rating-list"></div>
+                      <label for="emotion-comment">备注 <span class="muted">可选</span></label
+                      ><textarea
+                        id="emotion-comment"
+                        maxlength="10000"
+                        rows="2"
+                        placeholder="补充听感，或说明已确认选项中的误选。"
+                      ></textarea>
+                    </div>
+                  </div>
+                  <p id="emotion-needs" role="status" class="scope-note"></p>
+                  <div class="save-actions emotion-actions">
+                    <button id="emotion-previous" type="button">← 上一题</button
+                    ><button id="emotion-save" type="button">保存草稿</button
+                    ><button id="emotion-next" type="button" class="primary">完成，下一题 →</button>
+                  </div>
+                  <details class="methodology">
+                    <summary>键盘快捷键</summary>
+                    <p id="emotion-key-help"></p>
+                  </details>
+                  <div id="emotion-finish" class="notice" role="status" hidden></div>
+                  <button id="emotion-my-export" class="quiet" type="button">导出我在本部分的结果</button>
+                </section>
+                <section class="card listening-card" id="dialect-listening-card">
+                  <div class="sample-top">
+                    <div>
+                      <p id="sample-position" class="eyebrow"></p>
+                      <h2 id="sample-title"></h2>
+                      <p id="sample-meta" class="muted"></p>
+                    </div>
+                    <span id="listening-badge" class="blind-badge">独立试听</span>
+                  </div>
+                  <div class="audio-toolbar">
+                    <div id="variant-box">
+                      <label for="audio-variant">音频版本</label
+                      ><select id="audio-variant"></select>
+                    </div>
+                    <label for="playback-speed">播放速度</label
+                    ><select id="playback-speed">
+                      <option value="0.75">0.75×</option>
+                      <option value="1" selected>1×</option>
+                      <option value="1.25">1.25×</option>
+                      <option value="1.5">1.5×</option>
+                    </select>
+                  </div>
+                  <audio id="audio-player" controls preload="metadata"></audio>
+                  <p id="audio-error" class="error-text" role="alert" hidden></p>
+                  <div id="timer-panel" class="timer-panel developer-only" hidden>
+                    <div class="timer-main">
+                      <span id="timer-status" class="timer-status">尚未开始</span
+                      ><strong id="active-time">00:00</strong><span>有效标注用时</span>
+                    </div>
+                    <div class="timer-listen">
+                      <strong id="listen-time">00:00</strong><span>计时中的播放用时</span>
+                    </div>
+                    <button id="timer-toggle" type="button">开始计时</button>
+                    <p id="timer-hint" class="fine-print">
+                      播放时自动开始；切到后台或闲置 60 秒会暂停，可手动继续。
+                    </p>
+                  </div>
+                  <div class="sample-navigation">
+                    <button id="previous-item" type="button">← 上一条</button
+                    ><button id="replay-audio" type="button">从头重听</button
+                    ><button id="next-item" type="button">下一条 →</button>
+                  </div>
+                </section>
+                <section
+                  id="source-review-panel"
+                  class="card source-review-panel developer-only"
+                  hidden
+                  aria-labelledby="source-review-heading"
+                >
+                  <div class="section-heading">
+                    <div>
+                      <p class="eyebrow">DEVELOPER / 原标注参考</p>
+                      <h2 id="source-review-heading">原标注与 ASR 反馈</h2>
+                    </div>
+                    <span class="tag audit-tag">只读快照</span>
+                  </div>
+                  <p id="source-review-meta" class="muted"></p>
+                  <div id="source-review-reasons" class="scene-chips" aria-label="本题入选依据"></div>
+                  <dl id="source-review-fields" class="source-review-fields"></dl>
+                  <div class="source-review-text">
+                    <h3>原标注者修订后的完整文本</h3>
+                    <p id="source-review-corrected-text"></p>
+                  </div>
+                  <div class="source-review-text">
+                    <h3>原标注者记录的方言词或特殊读法</h3>
+                    <p id="source-review-dialect-words"></p>
+                  </div>
+                  <div class="source-review-text">
+                    <h3>原标注者备注</h3>
+                    <p id="source-review-notes"></p>
+                  </div>
+                  <p class="fine-print">
+                    这里保留建任务时的原标注版本。请结合音频，在下方填写你的审核结论；审核结果独立保存，原标注和题库答案保留。
+                  </p>
+                </section>
+                <form id="review-form" class="card review-card">
+                  <div class="section-heading">
+                    <div>
+                      <p id="review-stage-label" class="eyebrow">01 / 独立听辨</p>
+                      <h2 id="decision-question">这段是目标方言吗？</h2>
+                    </div>
+                    <span id="save-status" class="save-status" role="status" aria-live="polite"
+                      >尚未修改</span
+                    >
+                  </div>
+                  <fieldset>
+                    <legend class="sr-only">方言判断</legend>
+                    <div id="decision-options" class="choice-grid decision-grid"></div>
+                  </fieldset>
+                  <div class="form-columns annotation-scope">
+                    <div>
+                      <label for="accent">更具体的口音 <span class="muted">可选</span></label
+                      ><select id="accent" name="accent"></select>
+                    </div>
+                    <div>
+                      <label for="language-mix">片段内语言构成</label
+                      ><select id="language-mix" name="language_mix"></select>
+                    </div>
+                  </div>
+                  <div class="form-columns">
+                    <fieldset>
+                      <legend>判断把握</legend>
+                      <div id="confidence-options" class="inline-choices"></div>
+                    </fieldset>
+                    <fieldset>
+                      <legend>音频质量</legend>
+                      <div id="quality-options" class="inline-choices"></div>
+                    </fieldset>
+                  </div>
+                  <fieldset>
+                    <legend>听到的问题 <span class="muted">可多选</span></legend>
+                    <div id="quality-issues" class="issue-options"></div>
+                  </fieldset>
+                  <label for="notes">听辨备注</label
+                  ><textarea
+                    id="notes"
+                    name="notes"
+                    rows="2"
+                    maxlength="10000"
+                    placeholder="口音判断依据、听不清的位置，或其他意见"
+                  ></textarea>
+                  <p id="asr-required-hint" class="scope-note" hidden>
+                    本任务包含转写评测。请先完成独立听辨，再展开下方转写对照并核对文字，最后完成此题。
+                  </p>
+                  <div class="save-actions">
+                    <button id="save-now" type="button">保存草稿</button
+                    ><button id="complete-next" class="primary" type="button">完成此题，下一条 →</button>
+                  </div>
+                  <p class="fine-print">
+                    选项会自动保存为草稿；点击“完成此题”才计入任务完成进度。不确定可以如实填写。快捷键：1 / 2
+                    / 3 判断，空格播放，Ctrl + Enter 完成。
+                  </p>
+                </form>
+                <section id="asr-section" class="card evidence-card">
+                  <button
+                    id="toggle-asr"
+                    class="disclosure"
+                    type="button"
+                    aria-expanded="false"
+                    aria-controls="asr-evidence"
+                  >
+                    <span
+                      ><span class="eyebrow">02 / 转写评测</span><strong>展开转写对照与修订</strong
+                      ><small>先独立听音，再对照已有转写。</small></span
+                    ><span class="disclosure-icon">＋</span>
+                  </button>
+                  <div id="asr-evidence" class="evidence-content" hidden>
+                    <div class="asr-audio-controls">
+                      <button id="asr-play-restart" type="button">从头重播</button
+                      ><button id="asr-play-toggle" type="button">播放／暂停</button
+                      ><span class="fine-print">与上方共用同一播放器</span>
+                    </div>
+                    <div id="transcript-grid" class="transcript-grid"></div>
+                    <div class="diff-panel">
+                      <h3>文字差异对照</h3>
+                      <div class="diff-controls">
+                        <label for="diff-pair">对照</label
+                        ><select id="diff-pair">
+                          <option value="firered_qwen">FireRed ↔ Qwen</option>
+                          <option value="firered_final">FireRed ↔ 最终正文</option>
+                          <option value="qwen_final">Qwen ↔ 最终正文</option></select
+                        ><label
+                          ><input id="diff-ignore-punctuation" type="checkbox" checked />忽略标点与空白</label
+                        >
+                      </div>
+                      <div id="text-diff"></div>
+                      <p class="fine-print">高亮仅表示文本不同，不代表哪份转写正确。</p>
+                    </div>
+                    <fieldset>
+                      <legend>听音后的转写偏好</legend>
+                      <div id="asr-preference-options" class="inline-choices"></div>
+                    </fieldset>
+                    <div class="form-columns">
+                      <fieldset>
+                        <legend>最终正文是否正确</legend>
+                        <div id="transcript-correct-options" class="inline-choices"></div>
+                      </fieldset>
+                      <fieldset>
+                        <legend>标点</legend>
+                        <div id="punctuation-options" class="inline-choices"></div>
+                      </fieldset>
+                    </div>
+                    <label for="dialect-words">方言词或特殊读法</label
+                    ><textarea
+                      id="dialect-words"
+                      name="dialect_words"
+                      form="review-form"
+                      rows="2"
+                      maxlength="5000"
+                    ></textarea>
+                    <div class="label-action">
+                      <label for="corrected-text">修订后的完整文本</label
+                      ><button id="copy-final" class="quiet" type="button">以最终文本为起点</button>
+                    </div>
+                    <textarea
+                      id="corrected-text"
+                      name="corrected_text"
+                      form="review-form"
+                      rows="4"
+                      maxlength="20000"
+                      placeholder="可选；填写完整修订文本"
+                    ></textarea>
+                    <div class="save-actions">
+                      <button id="asr-save-now" type="button">保存草稿</button
+                      ><button id="asr-complete-next" class="primary" type="button">
+                        完成此题，下一条 →
+                      </button>
+                    </div>
+                    <p id="asr-save-status" class="save-status" role="status" aria-live="polite"></p>
+                  </div>
+                </section>
+                <section id="developer-evidence" class="card evidence-card developer-only">
+                  <button
+                    id="toggle-evidence"
+                    class="disclosure"
+                    type="button"
+                    aria-expanded="false"
+                    aria-controls="evidence-content"
+                  >
+                    <span
+                      ><span class="eyebrow">DEVELOPER / 完整证据</span><strong>来源、模型与处理记录</strong
+                      ><small>此部分只向开发者开放。</small></span
+                    ><span class="disclosure-icon">＋</span>
+                  </button>
+                  <div id="evidence-content" class="evidence-content" hidden></div>
+                </section>
+              </div>
+            </section>
+          </div>
+        </section>
+      </main>
+      <footer>同一工作台，持续发布新任务 · 标注自动保存在服务器 · 不确定无需勉强判断</footer>
+    </div>
+    <dialog id="project-stats-dialog" class="wide-dialog" aria-labelledby="project-stats-title">
+      <div class="section-heading">
+        <h2 id="project-stats-title">任务统计</h2>
+        <button type="button" data-close="project-stats-dialog">关闭</button>
+      </div>
+      <div id="project-stats-content"></div>
+      <div class="dialog-actions">
+        <button type="button" id="project-export">导出 JSON</button
+        ><button type="button" id="project-refresh">刷新统计</button>
+      </div>
+    </dialog>
+    <dialog id="conflict-dialog">
+      <div class="section-heading">
+        <h2>服务器已有更新的记录</h2>
+        <button type="button" data-close="conflict-dialog">暂不处理</button>
+      </div>
+      <p>当前编辑已保留。请比较后选择，不会自动覆盖另一窗口的记录。</p>
+      <div class="conflict-grid">
+        <section>
+          <h3>当前编辑</h3>
+          <pre id="conflict-local"></pre>
+        </section>
+        <section>
+          <h3>服务器记录</h3>
+          <pre id="conflict-server"></pre>
+        </section>
+      </div>
+      <div class="dialog-actions">
+        <button id="conflict-server-use" type="button">采用服务器记录</button
+        ><button id="conflict-local-use" class="primary" type="button">确认保存我的编辑</button>
+      </div>
+    </dialog>
+    <dialog id="stats-dialog" class="wide-dialog">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">PROGRESS & QUALITY</p>
+          <h2 id="stats-title">任务进度与质量</h2>
+        </div>
+        <button type="button" data-close="stats-dialog">关闭</button>
+      </div>
+      <div id="stats-content"></div>
+      <div class="dialog-actions">
+        <button id="export-task" class="developer-only" type="button">导出任务评测</button
+        ><button id="refresh-stats" type="button">刷新统计</button>
+      </div>
+    </dialog>
+    <dialog id="task-editor" class="wide-dialog">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">NEW BATCH, NEW TASK</p>
+          <h2 id="task-editor-title">准备一批新的听辨任务</h2>
+        </div>
+        <button type="button" data-close="task-editor">关闭</button>
+      </div>
+      <form id="task-editor-form">
+        <input id="edit-task-id" type="hidden" />
+        <div class="form-columns">
+          <div>
+            <label for="new-region">目标方言</label
+            ><select id="new-region">
+              <option value="tianjin">天津话</option>
+              <option value="shanghai">上海话</option>
+              <option value="southwest">汉地川渝方言</option>
+            </select>
+          </div>
+          <div>
+            <label for="new-mode">任务形式</label
+            ><select id="new-mode">
+              <option value="annotation">标注评测</option>
+              <option value="showcase">场景多样性试听</option>
+            </select>
+          </div>
+        </div>
+        <label for="new-title">任务名称</label
+        ><input
+          id="new-title"
+          maxlength="160"
+          required
+          placeholder="例如：川渝 · 场景多样性试听 · 第二批"
+        /><label for="new-description">任务说明</label
+        ><textarea
+          id="new-description"
+          rows="3"
+          maxlength="5000"
+          placeholder="说明这批声音的构成与标注重点"
+        ></textarea>
+        <div id="task-selection">
+          <div class="form-columns">
+            <div>
+              <label for="new-queue">数据队列</label
+              ><select id="new-queue">
+                <option value="all_candidates">全部机器候选</option>
+              </select>
+            </div>
+            <div>
+              <label for="new-scene">场景筛选</label
+              ><select id="new-scene">
+                <option value="">全部场景</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-columns">
+            <div>
+              <label for="new-limit">普通音频条数</label
+              ><input id="new-limit" type="number" min="1" max="2000" value="100" required />
+            </div>
+            <div>
+              <label for="new-gold-count">随机质检音频条数</label
+              ><input id="new-gold-count" type="number" min="0" max="100" value="10" required />
+            </div>
+          </div>
+          <p id="selection-summary" class="fine-print">
+            普通题与质检题分开选样；100 + 10 将形成 110 条任务。仅使用已审核的质检题。
+          </p>
+        </div>
+        <div class="toggle-options">
+          <label><input id="new-listener-visible" type="checkbox" />向试听者开放此任务</label
+          ><label><input id="new-show-asr" type="checkbox" checked />启用转写对照与评测</label>
+        </div>
+        <p class="fine-print">
+          先保存草稿，再发布。发布后固定题目与音频版本；后续批次请建立新任务。开放试听的任务不可用于泄露隐藏质检答案。
+        </p>
+        <p id="task-editor-error" class="error-text" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="submit" class="primary" id="save-task">保存任务草稿</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="gold-dialog" class="wide-dialog">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">DEVELOPER / QUALITY CONTROL</p>
+          <h2>质检题库</h2>
+        </div>
+        <button type="button" data-close="gold-dialog">关闭</button>
+      </div>
+      <p>核对音频、目标范围与可信标签依据后再通过。模型预测不能作为标准答案；有歧义的片段继续保留待审核。</p>
+      <div class="filter-grid">
+        <div>
+          <label for="gold-region">方言范围</label
+          ><select id="gold-region">
+            <option value="tianjin">天津话</option>
+            <option value="shanghai">上海话</option>
+            <option value="southwest">汉地川渝方言</option>
+          </select>
+        </div>
+        <button id="gold-refresh" type="button">刷新题库</button>
+      </div>
+      <div id="gold-content"></div>
+    </dialog>
+    <dialog id="legacy-dialog" class="wide-dialog">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">ARCHIVE / 只读记录</p>
+          <h2>历史标注</h2>
+        </div>
+        <button type="button" data-close="legacy-dialog">关闭</button>
+      </div>
+      <p class="fine-print">旧站标注原样保留，不自动当作新任务答案或质检真值。</p>
+      <select id="legacy-region">
+        <option value="tianjin">天津话</option>
+        <option value="shanghai">上海话</option>
+        <option value="southwest">川渝</option>
+      </select>
+      <div id="legacy-content"></div>
+      <div class="pagination">
+        <button id="legacy-prev" type="button">上一页</button><span id="legacy-page"></span
+        ><button id="legacy-next" type="button">下一页</button>
+      </div>
+    </dialog>
+    <dialog id="retired-dialog" class="wide-dialog">
+      <div class="section-heading">
+        <h2>已撤下的素材</h2>
+        <button type="button" data-close="retired-dialog">关闭</button>
+      </div>
+      <div id="retired-content"></div>
+    </dialog>
+  </body>
+</html>

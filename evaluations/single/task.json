@@ -1,0 +1,43 @@
+{
+  "title": "单音频 · 听感与听写",
+  "steps": [
+    {
+      "listen": [
+        "target"
+      ],
+      "fields": [
+        {
+          "id": "natural",
+          "label": "自然度",
+          "kind": "scale",
+          "min": 1,
+          "max": 5
+        },
+        {
+          "id": "clean",
+          "label": "有无杂音",
+          "kind": "choice",
+          "options": [
+            "有",
+            "无",
+            "不确定"
+          ]
+        },
+        {
+          "id": "transcript",
+          "label": "你听到了什么",
+          "kind": "text",
+          "limit": 500
+        },
+        {
+          "id": "comment",
+          "label": "备注",
+          "kind": "text",
+          "limit": 500,
+          "optional": true
+        }
+      ]
+    }
+  ],
+  "description": "听一段声音，记录自然度、背景音和听到的内容。"
+}

@@ -1,0 +1,27 @@
+{
+  "title": "带参考音的 A/B 比较",
+  "steps": [
+    {
+      "listen": [
+        "reference",
+        "candidate"
+      ],
+      "fields": [
+        {
+          "id": "pick",
+          "label": "谁的情感更接近参考音",
+          "kind": "pick",
+          "tie": true
+        },
+        {
+          "id": "comment",
+          "label": "理由",
+          "kind": "text",
+          "limit": 500,
+          "optional": true
+        }
+      ]
+    }
+  ],
+  "description": "先听参考音，再从匿名候选中选择更接近的一段。"
+}

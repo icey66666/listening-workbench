@@ -1,0 +1,10 @@
+[Unit]
+Description=Listening Workbench review
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/.local/share/listening-workbench
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=%h/.local/share/listening-workbench/venv/bin/python -B ops/review.py --config review.json
+TimeoutStartSec=30min

@@ -1,0 +1,358 @@
+/* Shared shell for experiment pages. Unknown markup never enters this cascade. */
+body[data-region='projects'] {
+  --accent: #226450;
+  --accent-soft: #e7f1eb;
+}
+.project-card,
+#project-page {
+  --muted: #60726d;
+  --brand: #256352;
+  overflow-wrap: anywhere;
+}
+.project-card .eyebrow,
+#project-page .eyebrow {
+  color: var(--brand);
+}
+.project-card .task-card-description {
+  font-size: 14px;
+  line-height: 1.65;
+}
+.project-card progress,
+.project-index progress {
+  --fill: var(--brand);
+  appearance: none;
+  height: 6px;
+  width: 100%;
+  min-width: 0;
+  border: none;
+  border-radius: 20px;
+  background: var(--soft);
+  overflow: hidden;
+  accent-color: var(--fill);
+}
+:is(.project-card, .project-index) progress::-webkit-progress-bar {
+  background: var(--soft);
+}
+:is(.project-card, .project-index) progress::-webkit-progress-value {
+  background: var(--fill);
+  border-radius: 20px;
+}
+:is(.project-card, .project-index) progress::-moz-progress-bar {
+  background: var(--fill);
+  border-radius: 20px;
+}
+.project-card progress {
+  margin: auto 0 12px;
+}
+.project-card progress + .task-card-footer {
+  border: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+#project-page {
+  max-width: 1140px;
+  margin: 32px auto;
+  color: var(--ink);
+}
+#project-page .workspace-heading {
+  align-items: flex-start;
+}
+#project-page .workspace-heading p.muted {
+  font-size: 14px;
+  white-space: pre-wrap;
+  margin-top: 6px;
+}
+.project-tools,
+.project-actions,
+.project-options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.project-tools {
+  flex-shrink: 0;
+  font-size: 13px;
+}
+.project-index {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  font-size: 13px;
+  font-weight: 600;
+  margin: 24px 0;
+  font-variant-numeric: tabular-nums;
+}
+#project-status:empty {
+  display: none;
+}
+#project-count {
+  color: var(--muted);
+  font-weight: 400;
+}
+.project-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  align-items: start;
+  gap: 20px;
+}
+#project-page .card {
+  min-width: 0;
+}
+#project-page .section-heading {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#project-page .section-heading h2 {
+  font-size: 18px;
+}
+#project-page .fine-print {
+  font-size: 13px;
+}
+#project-page button:disabled {
+  cursor: not-allowed;
+}
+#project-page .scope-note {
+  margin: 14px 0;
+  font-size: 13px;
+}
+#project-alert pre {
+  overflow: auto;
+  white-space: pre-wrap;
+  max-height: 12em;
+  font-size: 13px;
+}
+#project-alert summary {
+  cursor: pointer;
+}
+#project-alert details {
+  margin: 0.6rem 0;
+}
+#project-alert button {
+  margin: 4px 8px 0 0;
+}
+.project-track {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  margin-top: 12px;
+}
+.project-track audio {
+  width: 100%;
+  height: 44px;
+  display: block;
+  margin-top: 6px;
+}
+.project-track strong {
+  letter-spacing: 0.02em;
+}
+.project-track small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.project-track.playing {
+  border-color: var(--brand);
+  background: var(--accent-soft);
+}
+.project-track.heard small {
+  color: var(--brand);
+  font-weight: 600;
+}
+.project-track.heard small::before {
+  content: '✓ ';
+  font-weight: 600;
+}
+#project-fields fieldset {
+  border: none;
+  min-width: 0;
+  margin: 22px 0 0;
+  padding: 0;
+}
+#project-fields fieldset:disabled .project-options {
+  opacity: 0.74;
+}
+#project-fields legend {
+  font-size: 15px;
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 10px;
+  white-space: pre-wrap;
+}
+#project-fields legend small {
+  font-weight: 400;
+  margin-left: 8px;
+  color: var(--muted);
+}
+#project-fields textarea {
+  display: block;
+}
+#project-locked p {
+  white-space: pre-wrap;
+}
+.project-options label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 14px;
+  gap: 3px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 14px;
+  cursor: pointer;
+  margin: 0;
+}
+.project-options label input {
+  flex-shrink: 0;
+}
+.project-options label:has(:checked) {
+  background: var(--accent-soft);
+  color: var(--brand);
+  border-color: var(--brand);
+}
+.project-options label:has(:focus-visible) {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.project-options label:has(:disabled) {
+  cursor: not-allowed;
+}
+.project-options label:has(:not(:disabled)):hover {
+  border-color: var(--brand);
+}
+.project-scale {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 4.6em min-content minmax(0, 1fr) min-content 3.2em;
+  gap: 10px;
+  margin: 6px 0;
+  font-variant-numeric: tabular-nums;
+}
+.project-scale:not(.rated) {
+  color: var(--muted);
+}
+.project-scale small {
+  color: var(--muted);
+}
+.project-scale output {
+  font-weight: 600;
+  text-align: center;
+  background: var(--soft);
+  border-radius: 5px;
+  padding: 2px;
+}
+#project-fields input[type='range'] {
+  width: 100%;
+  min-height: 32px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+#project-fields .project-scale:not(.rated) input[type='range'] {
+  accent-color: #9bada6;
+}
+.project-interval {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: 1.25fr 1fr 1fr;
+}
+.project-interval label {
+  margin: 0;
+}
+.project-ranking {
+  padding-left: 24px;
+  margin: 8px 0;
+}
+.project-ranking li {
+  padding-left: 6px;
+  margin: 3px 0;
+}
+.project-ranking li > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.project-ranking button {
+  font-size: 12px;
+  padding: 6px 10px;
+}
+.project-ranking strong {
+  margin-right: auto;
+  font-weight: 500;
+}
+.project-actions {
+  border-top: 1px solid var(--line);
+  margin-top: 22px;
+  padding-top: 20px;
+  justify-content: flex-end;
+}
+#project-prev {
+  margin-right: auto;
+}
+@media (min-width: 881px) and (min-height: 540px) {
+  .project-audio {
+    position: sticky;
+    top: 100px;
+    max-height: calc(100vh - 130px);
+    overflow-y: auto;
+  }
+}
+@media (max-width: 880px) {
+  #project-page {
+    max-width: 640px;
+    margin-top: 24px;
+  }
+  #project-page .workspace-heading {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .project-tools button {
+    font-size: 12px;
+    padding: 4px 8px;
+  }
+  .project-index {
+    margin: 18px 0;
+    gap: 10px;
+  }
+  .project-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .project-track {
+    padding: 8px 12px;
+  }
+  .project-track audio {
+    height: 40px;
+  }
+}
+@media (max-width: 480px) {
+  .project-options {
+    gap: 6px;
+  }
+  .project-options label {
+    padding: 6px 10px;
+  }
+  .project-scale {
+    gap: 5px;
+    font-size: 12px;
+  }
+  .project-interval {
+    grid-template-columns: 1fr 1fr;
+  }
+  .project-interval label:first-child {
+    grid-column: span 2;
+  }
+  .project-actions {
+    gap: 6px;
+  }
+  .project-actions button {
+    font-size: 13px;
+    padding: 10px 8px;
+  }
+  #project-next {
+    flex: 1 0 auto;
+  }
+}

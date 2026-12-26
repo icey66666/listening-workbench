@@ -1,0 +1,157 @@
+name: Review exact PR revision
+run-name: Review ${{ inputs.base || github.event.pull_request.base.sha }}..${{ inputs.head || github.event.pull_request.head.sha }}
+
+on:
+  # Only trusted main is checked out. Never run a PR checkout in this workflow.
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        type: string
+        required: true
+      base:
+        description: Full main commit reviewed
+        type: string
+        required: true
+      head:
+        description: Full PR commit reviewed
+        type: string
+        required: true
+      mode:
+        description: Authorized API review or attest independent local results
+        type: choice
+        required: true
+        options: [local, codex]
+      primary:
+        description: Primary JSON report in local mode
+        type: string
+      secondary:
+        description: Second independent JSON report when required in local mode
+        type: string
+
+permissions: {}
+concurrency:
+  group: review-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      pr: ${{ steps.plan.outputs.pr }}
+      base: ${{ steps.plan.outputs.base }}
+      head: ${{ steps.plan.outputs.head }}
+      rounds: ${{ steps.plan.outputs.rounds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate authorization, exact revisions and review scope
+        id: plan
+        env:
+          ENABLED: ${{ vars.CODEX_REVIEW_ENABLED }}
+          AUTO_AUTHORS: ${{ vars.CODEX_AUTO_AUTHORS }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I audit/gate.py plan
+
+  primary:
+    needs: plan
+    if: needs.plan.outputs.rounds == '1' || needs.plan.outputs.rounds == '2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    environment: codex-review
+    outputs:
+      result: ${{ steps.review.outputs.final-message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Produce inert patch text from Git objects
+        env:
+          PR: ${{ needs.plan.outputs.pr }}
+          BASE: ${{ needs.plan.outputs.base }}
+          HEAD: ${{ needs.plan.outputs.head }}
+        run: python3 -I audit/gate.py prompt "$PR" "$BASE" "$HEAD" primary > review-input.txt
+      - uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        id: review
+        with:
+          prompt-file: review-input.txt
+          output-schema-file: audit/review.schema.json
+          permission-profile: ':read-only'
+          codex-home: ${{ github.workspace }}/.github/review-home
+          codex-args: '["--ephemeral"]'
+          safety-strategy: drop-sudo
+          allow-users: ${{ github.actor }}
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+
+  secondary:
+    needs: plan
+    if: needs.plan.outputs.rounds == '2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    environment: codex-review
+    outputs:
+      result: ${{ steps.review.outputs.final-message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build an independent review without the first opinion
+        env:
+          PR: ${{ needs.plan.outputs.pr }}
+          BASE: ${{ needs.plan.outputs.base }}
+          HEAD: ${{ needs.plan.outputs.head }}
+        run: python3 -I audit/gate.py prompt "$PR" "$BASE" "$HEAD" secondary > review-input.txt
+      - uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        id: review
+        with:
+          prompt-file: review-input.txt
+          output-schema-file: audit/review.schema.json
+          permission-profile: ':read-only'
+          codex-home: ${{ github.workspace }}/.github/review-home
+          codex-args: '["--ephemeral"]'
+          safety-strategy: drop-sudo
+          allow-users: ${{ github.actor }}
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+
+  publish:
+    needs: [plan, primary, secondary]
+    if: always() && needs.plan.result == 'success' && (needs.plan.outputs.rounds == '1' || needs.plan.outputs.rounds == '2')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require explicit fresh decisions and recheck live revisions
+        env:
+          ENABLED: ${{ vars.CODEX_REVIEW_ENABLED }}
+          AUTO_AUTHORS: ${{ vars.CODEX_AUTO_AUTHORS }}
+          GH_TOKEN: ${{ github.token }}
+          ROUNDS: ${{ needs.plan.outputs.rounds }}
+          FIRST: ${{ needs.primary.outputs.result }}
+          FIRST_JOB: ${{ needs.primary.result }}
+          SECOND: ${{ needs.secondary.outputs.result }}
+          SECOND_JOB: ${{ needs.secondary.result }}
+        run: python3 -I audit/gate.py finish
