@@ -171,6 +171,12 @@ class IntakeTests(unittest.TestCase):
             p.mkdir(mode=0o700)
         self.addCleanup(os.umask, os.umask(0o077))
         rule = dict(inbox=str(self.args["inbox"]), enabled=True, owner_uid=os.getuid(), max_bytes=4096)
+        access = dict(
+            codes=["example", "admin"],
+            roles={"example": "annotator", "admin": "developer"},
+            listener_visible=False,
+        )
+        rule.update(access)
         cfg = dict(
             state=str(state / "review-state"), publish=dict(vault=str(state / "vault"), projects={"ab": rule})
         )
@@ -187,7 +193,12 @@ class IntakeTests(unittest.TestCase):
                 (p / "task.json").write_text(
                     json.dumps(dict(title="合成", steps=[dict(listen=["candidate"], fields=[question])]))
                 )
-                return dict(root=data["root"], version=data["version"], codes=["example"]), "test"
+                return dict(
+                    root=data["root"],
+                    version=data["version"],
+                    **access,
+                    receipt="2-" + "a" * 40 + "-" + "b" * 40 + ".json",
+                ), "f" * 40
 
             return intake.stage_submission(cfg, rule, "ab", 2, "b" * 40, trusted, prev, page)
 

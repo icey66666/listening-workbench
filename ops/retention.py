@@ -117,7 +117,11 @@ def inventory(cfg):
     pending = config(Path(settings["runtime"]) / "projects.json")
     for spec in pending.values():
         path = Path(spec["root"])
-        require(path.is_absolute() and not vault.is_relative_to(path.resolve()))
+        require(
+            path.is_absolute()
+            and not vault.is_relative_to(path.resolve())
+            and not path.resolve().is_relative_to(vault)
+        )
     for filename, _, snapshot in records(state.parent / "bindings"):
         for spec in snapshot.values():
             path = Path(spec["root"])

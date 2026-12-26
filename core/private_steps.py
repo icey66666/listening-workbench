@@ -45,7 +45,7 @@ def load_submission(code, slug, binding):
     """
     from .projects import load_project
 
-    project = load_project(code, slug, binding)
+    project = load_project(code, slug, binding, provisional=True)
     check(project["renderer"] in ("standard", "custom"), "专用任务需要独立核验")
     steps = project["task"]["steps"]
     for item in project["items"]:

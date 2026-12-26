@@ -218,6 +218,15 @@ class PublishingTests(unittest.TestCase):
         view = publishing.restricted(self.settings, saved)
         spec = view["first"]
         self.assertEqual(load_project(self.code, "first", spec)["fingerprint"], spec["expected_fingerprint"])
+        for key in ("receipt", "roles", "expected_fingerprint"):
+            with self.assertRaises(ValueError):
+                load_project(self.code, "first", {k: v for k, v in spec.items() if k != key})
+        manifest = Path(spec["root"]) / "manifest.jsonl"
+        original = manifest.read_bytes()
+        manifest.write_bytes(b" " + original)
+        with self.assertRaisesRegex(ValueError, "审核记录"):
+            load_project(self.code, "first", spec)
+        manifest.write_bytes(original)
         sample(Path(spec["root"]) / "a.wav", 880)
         with self.assertRaises(ValueError):
             publishing.check_content(evidence["publication"])
