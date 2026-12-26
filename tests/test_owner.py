@@ -13,6 +13,7 @@ from run import write
 
 class OwnerTest(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.state = root / "operator"
         self.inbox = root / "inbox"

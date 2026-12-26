@@ -4,7 +4,7 @@ No project code is imported. The caller must use the trusted project loader to
 validate question semantics and media on the frozen copy before activation.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 import hashlib
 import io
@@ -70,7 +70,9 @@ def owner(fd, uid, *, inbox=False):
 
 @contextmanager
 def directory(parent, names, uid):
-    require(all(parts(n) == [n] for n in names))
+    require(not isinstance(names, (str, bytes)))
+    names = tuple(names)
+    require(names and len(names) <= 16 and all(parts(n) == [n] for n in names))
     fd = os.dup(parent) if parent is not None else os.open("/", TRAVERSE)
     try:
         for i, name in enumerate(names):
@@ -158,7 +160,7 @@ def copy_set(fd, uid, target, obj, budget):
             if path not in seen:
                 *folders, filename = parts(path)
                 require(filename.lower().endswith(".wav"))
-                with directory(fd, folders, uid) as parent:
+                with directory(fd, folders, uid) if folders else nullcontext(fd) as parent:
                     wav = read(parent, filename, uid, min(LIMIT, available))
                 require(wav[:4] == b"RIFF" and wav[8:12] == b"WAVE")
                 output = target / path

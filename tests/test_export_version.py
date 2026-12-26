@@ -1,4 +1,5 @@
 from contextlib import closing
+import os
 import json
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,7 @@ from ops.export_version import export
 
 class HistoryTests(unittest.TestCase):
     def test_post_switch_export_includes_last_committed_draft_and_its_own_mapping(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         vault = state / "vault"
         root = vault / ("wbpack-" + "b" * 32)

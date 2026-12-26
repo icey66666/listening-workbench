@@ -21,6 +21,7 @@ REPO = "example/workbench"
 
 class PublishingTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         self.enterContext(
             patch.dict(
                 os.environ,
