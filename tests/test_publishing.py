@@ -54,6 +54,7 @@ class PublishingTests(unittest.TestCase):
                 owner_uid=os.getuid(),
                 max_bytes=1 << 20,
                 codes=["dev", "rate"],
+                roles={"dev": "developer", "rate": "annotator"},
                 listener_visible=False,
             )
         self.cfg = dict(
@@ -202,3 +203,73 @@ class PublishingTests(unittest.TestCase):
         write(self.state / "review.json", self.cfg)
         with self.assertRaises(ValueError):
             self.compose()
+
+    def test_roles_are_pinned_and_rollback_cannot_widen_access(self):
+        runtime = Path(self.settings["runtime"])
+        creds = runtime / "credentials.json"
+        stored = publishing.load(creds)
+        stored["codes"].extend([dict(id="observer", role="listener"), dict(id="other", role="developer")])
+        write(creds, stored)
+        rule = self.cfg["publish"]["projects"]["first"]
+        rule["roles"].update(observer="listener", other="developer")
+        rule["codes"].extend(["observer", "other"])
+        rule["listener_visible"] = True
+        write(self.state / "review.json", self.cfg)
+        self.merge(self.request())
+        current = self.git("rev-parse", "HEAD")
+        old = self.compose()
+        self.snapshot(current, old)
+        publishing.check_snapshot(self.settings, self.state / current)
+        swapped = publishing.load(creds)
+        swapped["codes"][0]["role"], swapped["codes"][1]["role"] = "annotator", "developer"
+        write(creds, swapped)
+        with self.assertRaises(ValueError):
+            self.compose()
+        write(creds, stored)
+        rule.update(
+            codes=["dev", "rate"], roles=dict(dev="developer", rate="annotator"), listener_visible=False
+        )
+        write(self.state / "review.json", self.cfg)
+        with self.assertRaises(ValueError):
+            publishing.check_snapshot(self.settings, self.state / current)
+        self.git("commit", "--allow-empty", "-qm", "Later")
+        updated = self.compose(current)["first"]
+        self.assertEqual(updated["codes"], ["dev", "rate"])
+        self.assertFalse(updated["listener_visible"])
+        self.assertEqual(updated["root"], old["first"]["root"])
+
+    def test_cached_versions_rechecked_and_multiple_unpublished_batches_refused(self):
+        path = self.merge(self.request())
+        record = publishing.load(path)
+        ref = self.state / self.base
+        ref.mkdir()
+        (self.state / "current").unlink()
+        (self.state / "current").symlink_to(ref)
+        publishing.recheck(self.cfg, record)
+        with closing(sqlite3.connect(Path(self.settings["runtime"]) / "workbench.sqlite3")) as db:
+            db.execute("INSERT INTO project_versions VALUES('first','v1')")
+            db.commit()
+        with self.assertRaises(ValueError):
+            publishing.recheck(self.cfg, record)
+        with self.assertRaises(ValueError):
+            self.compose()
+        with closing(sqlite3.connect(Path(self.settings["runtime"]) / "workbench.sqlite3")) as db:
+            db.execute("DELETE FROM project_versions")
+            db.commit()
+        page = self.code / "evaluations/first/task.json"
+        page.write_text(page.read_text() + "\n")
+        self.git("commit", "-am", "Different release", "-q")
+        with self.assertRaises(ValueError):
+            self.compose()
+
+    def test_private_manifest_may_not_supersede_reviewed_rules(self):
+        record = self.request()
+        manifest = self.inbox / "first/batch/manifest.jsonl"
+        row = publishing.load(manifest)
+        row["steps"] = [dict(listen=[], fields=[dict(id="other", kind="text", label="Other")])]
+        lines(manifest, [row])
+        with self.assertRaises(submit_project.RequestError):
+            submit_project.submit("first", 12, manifest.parent.parent, manifest.parent, "v1")
+        spec = dict(root=str(manifest.parent), codes=["dev"], version="v1")
+        with self.assertRaises(ValueError):
+            publishing.validate(TRUSTED, self.code, "first", spec, 1)

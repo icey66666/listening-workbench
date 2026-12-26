@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -13,6 +14,7 @@ import tempfile
 from contextlib import closing
 
 from ops import intake
+from ops.retention import prune, reserve
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 SHA = re.compile("[a-f0-9]{40}")
@@ -42,6 +44,47 @@ def check_codes(runtime, rule):
     if rule["listener_visible"]:
         expected.add("listener")
     check({roles[k] for k in ids} == expected)
+    actual = {k: roles[k] for k in ids}
+    check("roles" not in rule or actual == rule["roles"])
+    return actual
+
+
+def permissions(runtime, rule):
+    check("roles" in rule)
+    check_codes(runtime, rule)
+    return {key: rule[key] for key in ("codes", "roles", "listener_visible")}
+
+
+def check_snapshot(settings, release):
+    """Never restore a wider grant by switching to an older frozen binding."""
+    if not settings.get("publisher"):
+        return
+    state = private(settings["state"])
+    policy = load(state / "review.json")["publish"]
+    vault = private(policy["vault"])
+    snapshot = load(state / "bindings" / (release.name + ".json"))
+    for slug, spec in snapshot.items():
+        if slug in policy["projects"] or Path(spec["root"]).parent == vault:
+            check(private(spec["root"]).parent == vault)
+            allowed = permissions(Path(settings["runtime"]), policy["projects"][slug])
+            check(all(spec[key] == value for key, value in allowed.items()))
+
+
+def recheck(cfg, record):
+    """Do not let a cached copy cross an activation or authorization change."""
+    state = private(Path(cfg["state"]).parent)
+    settings = load(state / "deploy.json")
+    runtime = Path(settings["runtime"])
+    slug = record["project"]
+    proof = record["publication"]
+    spec = proof["spec"]
+    check(settings.get("publisher") is True and not (state / "paused").exists())
+    check((state / "current").resolve(strict=True).name == record["base"])
+    check(slug not in load(runtime / "projects.json"))
+    check(private(spec["root"]).parent == private(cfg["publish"]["vault"]))
+    allowed = permissions(runtime, authorized(cfg, slug, record["uid"]))
+    check(all(spec[key] == value for key, value in allowed.items()))
+    unused(runtime, slug, spec["version"])
 
 
 def authorized(cfg, slug, uid):
@@ -105,6 +148,8 @@ from core.projects import load_project
 p = load_project(Path(sys.argv[2]), sys.argv[3], json.load(sys.stdin))
 if p['renderer'] not in ('standard','custom') or len(p['items']) != int(sys.argv[4]):
     sys.exit(2)
+if any('steps' in item and item['steps'] != p['task']['steps'] for item in p['items']):
+    sys.exit(3)
 print(p['fingerprint'])
 """
     result = subprocess.run(
@@ -132,12 +177,13 @@ def prepare(cfg, record, git):
         and settings["state"] == str(state)
     )
     runtime = Path(settings["runtime"])
-    check_codes(runtime, rule)
+    access = permissions(runtime, rule)
     check(slug not in load(runtime / "projects.json"))
     vault = private(cfg["publish"]["vault"])
     current = (state / "current").resolve(strict=True)
     check(not (state / "paused").exists())
     check(shutil.disk_usage(vault).free > rule["max_bytes"] + (2 << 30))
+    reserve(cfg, rule["max_bytes"])
     with tempfile.TemporaryDirectory(dir=vault) as temporary:
         path = Path(temporary)
         data = intake.freeze(
@@ -156,12 +202,11 @@ def prepare(cfg, record, git):
             tree = project_files(record, pages, git)
         spec = dict(
             root=data["root"],
-            codes=rule["codes"],
-            listener_visible=rule["listener_visible"],
+            **access,
             version=data["version"],
         )
         fingerprint = validate(current, pages, slug, spec, data["count"])
-        destination = vault / f"{slug}-{record['pr']}-{record['head']}-{path.name}"
+        destination = vault / ("wbpack-" + secrets.token_hex(16))
         (path / "data").rename(destination)
         spec["root"] = str(destination)
         return dict(tree=tree, spec=spec, rule=rule, count=data["count"], fingerprint=fingerprint)
@@ -218,18 +263,19 @@ def compose(settings, git, current, sha, release, read_pr):
     for slug, spec in previous.items():
         if Path(spec["root"]).parent == vault:
             check(slug in projects)
-            manual[slug] = spec
+            manual[slug] = {**spec, **permissions(runtime, projects[slug])}
     for slug in projects:
         check(SLUG.fullmatch(slug))
         directory = "evaluations/" + slug + "/"
-        commit = git("log", "--first-parent", "-1", "--format=%H", current + ".." + sha, "--", directory)
+        commit = git("log", "--first-parent", "--format=%H", current + ".." + sha, "--", directory)
         if not commit:
             continue
         check(SHA.fullmatch(commit))
         evidence = receipt(cfg, slug, commit, git, read_pr)
         spec = evidence["spec"]
         check(private(spec["root"]).parent == vault)
-        check_codes(runtime, spec)
+        unused(runtime, slug, spec["version"])
+        check(all(spec[key] == value for key, value in permissions(runtime, projects[slug]).items()))
         check(
             validate((state / "current").resolve(strict=True), release, slug, spec, evidence["count"])
             == evidence["fingerprint"]

@@ -300,6 +300,7 @@ def switch(link, release):
 
 
 def deploy(cfg, release):
+    publishing.check_snapshot(cfg, release)
     state = Path(cfg["state"])
     link = state / "current"
     previous = link.resolve(strict=True)
@@ -314,6 +315,7 @@ def deploy(cfg, release):
         healthy(cfg["port"], release.name)
     except BaseException:
         (state / "paused").touch()
+        publishing.check_snapshot(cfg, previous)
         switch(link, previous)
         run("systemctl", "--user", "restart", cfg["unit"])
         healthy(cfg["port"], previous.name)
@@ -349,6 +351,8 @@ def main():
         else:
             release = release_for(cfg, args.approve_core)
         if release:
+            if not args.stage_only:
+                publishing.check_snapshot(cfg, release)
             rehearse(config, cfg, release)
             if not args.stage_only:
                 deploy(cfg, release)

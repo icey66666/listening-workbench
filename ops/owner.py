@@ -20,6 +20,7 @@ if not __package__:
 from ops import intake, publishing
 
 STATE = Path(__file__).resolve().parents[1]
+INIT_BACKUP = ".review-before-init"
 load = publishing.load
 
 
@@ -28,11 +29,61 @@ def need(ok, message):
         raise SystemExit(message)
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write(path, obj):
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as stream:
-        json.dump(obj, stream, indent=2, ensure_ascii=False)
-        stream.write("\n")
-    Path(stream.name).replace(path)
+    stream = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8")
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(obj, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+        sync_directory(path.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def initialize(state, cfg, settings, publish):
+    # Both services are locked. Preserve the original inode so rollback works even
+    # on a full disk. The deployment switch is the commit point for both files.
+    review, deploy, backup = state / "review.json", state / "deploy.json", state / INIT_BACKUP
+    if backup.exists():
+        old = load(backup)
+        need(
+            "publish" not in old and cfg in (old, old | {"publish": publish}),
+            "上次初始化中断，请核对配置后用原参数重试",
+        )
+        if settings.get("publisher") is True:
+            need("publish" in cfg, "请核对两份配置")
+            backup.unlink()
+            sync_directory(state)
+            return
+    else:
+        need("publish" not in cfg and not settings.get("publisher"), "请勿重复初始化")
+        backup.hardlink_to(review)
+    try:
+        sync_directory(state)
+        write(review, cfg | {"publish": publish})
+        write(deploy, settings | {"publisher": True})
+    except BaseException:
+        if load(deploy).get("publisher") is not True:
+            if backup.samefile(review):
+                backup.unlink()
+            else:
+                backup.replace(review)
+            sync_directory(state)
+        raise
+    backup.unlink()
+    sync_directory(state)
 
 
 @contextmanager
@@ -106,7 +157,7 @@ def grant(state, cfg, settings, args, inbox):
         enabled=True,
         max_bytes=1 << 30,
     )
-    publishing.check_codes(runtime, rule)
+    rule["roles"] = publishing.check_codes(runtime, rule)
     names = cfg["authors"].setdefault(author, [])
     need(names != ["*"], "不可将普通项目授权与维护者通配权限混用")
     names.append(slug)
@@ -125,22 +176,20 @@ def manage(state, args):
         "实例配置不一致",
     )
     if args.command == "init":
-        need("publish" not in cfg and not settings.get("publisher"), "请勿重复初始化")
         need(all(v == ["*"] or not v for v in cfg["authors"].values()), "已有旧式授权，先迁移")
         vault = publishing.private(args.vault)
         need(not any(vault.iterdir()) and not vault.is_relative_to(state), "请使用独立的空目录")
-        cfg["publish"] = dict(vault=str(vault), projects={})
+        publish = dict(vault=str(vault), projects={})
         if getattr(args, "inbox_base", None):
             base = Path(args.inbox_base)
             need(
                 base.is_absolute() and base.resolve(strict=True) == base and base.is_dir(),
                 "请核对交付目录根路径",
             )
-            cfg["publish"]["inbox_base"] = str(base)
-        settings["publisher"] = True
-        write(state / "review.json", cfg)
-        write(state / "deploy.json", settings)
+            publish["inbox_base"] = str(base)
+        initialize(state, cfg, settings, publish)
         return
+    need(not (state / INIT_BACKUP).exists(), "上次初始化中断，请按原参数重试 init")
     projects = cfg["publish"]["projects"]
     if args.command == "list":
         active = (state / "current").resolve(strict=True).name
@@ -153,7 +202,7 @@ def manage(state, args):
                 rule["author"],
                 "UID",
                 rule["owner_uid"],
-                "已启用" if rule["enabled"] else "已暂停",
+                "已启用" if rule["enabled"] else "已暂停投稿",
                 bound.get(slug, {}).get("version", "尚未发布"),
             )
         return
@@ -175,11 +224,15 @@ def manage(state, args):
         names = cfg["authors"][rule["author"]]
         need(names != ["*"], "请核对通配权限")
         rule["enabled"] = args.command == "resume"
-        if rule["enabled"] and args.project not in names:
-            names.append(args.project)
+        if rule["enabled"]:
+            publishing.permissions(Path(settings["runtime"]), rule)
+            if args.project not in names:
+                names.append(args.project)
         if not rule["enabled"] and args.project in names:
             names.remove(args.project)
     write(state / "review.json", cfg)
+    if args.command == "pause":
+        print("仅暂停该项目的投稿，已发布任务的访问权限保持不变。")
 
 
 def main():

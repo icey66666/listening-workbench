@@ -158,6 +158,10 @@ def allowed(grants, project):
     return grants == ["*"] or (project is not None and project in grants)
 
 
+def self_service(cfg, project):
+    return project in cfg.get("publish", {}).get("projects", {})
+
+
 def review(cfg, pr, path):
     number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     uid = str(pr["user"]["id"])
@@ -174,10 +178,13 @@ def review(cfg, pr, path):
         if not allowed(cfg["authors"][uid], project):
             record["stage"] = "outside-grant"
             return
-        lenses = ("primary",) if project else ("primary", "secondary")
+        # gate.review_input uses the single-project shorthand only for one review.
+        # Keep the actual project in the record even when requiring both opinions.
+        single = project if project and not self_service(cfg, project) else None
+        lenses = ("primary",) if single else ("primary", "secondary")
         inputs = {"pr": str(number), "base": base, "head": head, "mode": "local"}
         for lens in lenses:
-            prompt = gate.review_input(number, base, head, lens, project, diff, contract)
+            prompt = gate.review_input(number, base, head, lens, single, diff, contract)
             report = codex(prompt, base, head)
             record["reports"].append(report)
             inputs[lens] = json.dumps(report, ensure_ascii=False)
@@ -220,7 +227,7 @@ def run_result(repo, url, name, event, base, head, sha, number):
     return identity[2] == base and run["status"] == "completed" and run["conclusion"] == "success"
 
 
-def verified(repo, pr, *, retry_data=False):
+def verified(repo, pr, *, reviews=1, retry_data=False):
     """Recheck the two required signals independent of a PR-supplied workflow."""
     states = ("clean", "unstable") if retry_data else ("clean",)
     if pr["mergeable"] is not True or pr["mergeable_state"] not in states:
@@ -240,7 +247,7 @@ def verified(repo, pr, *, retry_data=False):
         review
         and review["state"] == "success"
         and review["creator"]["login"] == "github-actions[bot]"
-        and review["description"] == f"1 review(s) passed against {base[:12]}"
+        and review["description"] == f"{reviews} review(s) passed against {base[:12]}"
         and run_result(
             repo, review["target_url"], "review", "workflow_dispatch", base, head, base, pr["number"]
         )
@@ -294,6 +301,7 @@ def ready(cfg, record, path):
             record["publication"] = publishing.prepare(cfg, record, gate.git)
             save(path, record)
         publishing.check(record["publication"]["rule"] == rule)
+        publishing.recheck(cfg, record)
     except intake.MissingRequest:
         data_status(repo, path, record, "pending", "Waiting for the private application for this PR and HEAD")
         return False
@@ -309,10 +317,39 @@ def ready(cfg, record, path):
     return True
 
 
+def approved(reports, count, base, head):
+    try:
+        return (
+            isinstance(reports, list)
+            and len(reports) == count
+            and all(gate.report(json.dumps(item), base, head)["decision"] == "pass" for item in reports)
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+def deployed(cfg, base):
+    current = cfg["state"].parent / "current"
+    try:
+        return current.is_symlink() and current.is_dir() and current.resolve(strict=True).name == base
+    except (OSError, RuntimeError):
+        return False
+
+
+def expired(path, record):
+    if 0 <= time.time() - record["created"] < 86400:
+        return False
+    record["stage"] = "expired"
+    save(path, record)
+    return True
+
+
 def try_merge(cfg, pr, path, record):
     repo = cfg["repo"]
     number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     uid = str(pr["user"]["id"])
+    managed = self_service(cfg, record.get("project"))
+    reviews = 2 if managed else 1
     if not (
         cfg["auto_merge"] is True
         and record["stage"] == "pending-checks"
@@ -320,30 +357,34 @@ def try_merge(cfg, pr, path, record):
         and (record["repo"], record["pr"], record["base"], record["head"], record["uid"])
         == (repo, number, base, head, uid)
         and allowed(cfg["authors"].get(uid, []), record["project"])
-        and len(record["reports"]) == 1
-        and gate.report(json.dumps(record["reports"][0]), base, head)["decision"] == "pass"
+        and approved(record.get("reports"), reviews, base, head)
     ):
         return
-    if time.time() - record["created"] > 86400:
-        record["stage"] = "expired"
-        save(path, record)
+    if expired(path, record):
         return
     fresh = current(repo, pr)
-    project = record["project"]
-    managed = project in cfg.get("publish", {}).get("projects", {})
     if managed:
+        if not deployed(cfg, base):
+            return
         # A pending/failed optional data status may itself make a PR unstable.
         # Allow that only to retry intake, never to authorize a merge.
-        if not verified(repo, fresh, retry_data=bool(record.get("data_attempt"))) or not ready(
-            cfg, record, path
-        ):
+        if not verified(
+            repo, fresh, reviews=reviews, retry_data=bool(record.get("data_attempt"))
+        ) or not ready(cfg, record, path):
             return
         fresh = current(repo, pr)
     elif "publication" in record or (cfg.get("publish") and cfg["authors"][uid] != ["*"]):
         return
-    if not verified(repo, fresh):
+    if not verified(repo, fresh, reviews=reviews):
         return
-    current(repo, pr)
+    latest = current(repo, pr)
+    if managed and (
+        latest["mergeable_state"] != "clean" or latest["mergeable"] is not True or not deployed(cfg, base)
+    ):
+        return
+    # A large private data set can take minutes to copy and validate.
+    if expired(path, record):
+        return
     # Require a protected, up-to-date base. GitHub also checks head at merge time.
     record["stage"] = "merge-requested"
     save(path, record)
@@ -389,7 +430,11 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        run_once(configuration(args.config))
+        active = configuration(args.config)
+        gate.need(active["state"] == cfg["state"], "Review directory changed while taking lock")
+        if active.get("publish"):
+            publishing.prune(active)
+        run_once(active)
 
 
 if __name__ == "__main__":

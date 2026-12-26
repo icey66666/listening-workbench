@@ -141,6 +141,10 @@ def submit(project, pr, inbox, data, version):
         manifest == read_beneath(data, "manifest.jsonl", 64 << 20) and head == checked_head(project),
         "检查期间项目或清单发生变化，请重新运行。",
     )
+    require(
+        all("steps" not in item or item["steps"] == result["task"]["steps"] for item in result["items"]),
+        "自助项目不能用私有题单改写公开的作答步骤，请将规则放入 task.json。",
+    )
     digest = hashlib.sha256(manifest)
     for item in result["items"]:
         for track in item["tracks"]:
