@@ -54,7 +54,13 @@ class OwnerTest(unittest.TestCase):
         self.enterContext(patch.object(owner, "synced", return_value=True))
         self.enterContext(patch.object(owner.pwd, "getpwnam")).return_value.pw_uid = 123456
         # Act as an operator with read-only access to an independently owned folder.
-        self.enterContext(patch.object(owner.intake, "owner"))
+        # In this fixture both synthetic accounts share the runner UID.
+        original = owner.intake.directory
+        self.enterContext(
+            patch.object(
+                owner.intake, "directory", lambda parent, names, uid: original(parent, names, os.getuid())
+            )
+        )
         self.enterContext(patch.object(os, "access", return_value=False))
         self.output = self.enterContext(patch("builtins.print"))
 
