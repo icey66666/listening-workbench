@@ -47,7 +47,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(repo, REPO)
         if method != "GET":
             self.events.append((method, path, payload))
-            return {"merged": True} if method == "PUT" else None
+            return {"merged": True, "sha": "d" * 40} if method == "PUT" else None
         if path.startswith("/pulls?"):
             return [PR]
         if path == "/pulls/12":

@@ -136,7 +136,8 @@ def load_project(code, slug, binding):
     check(SLUG.fullmatch(slug), "项目名无效")
     check(
         isinstance(binding, dict)
-        and binding.keys() <= {"root", "version", "codes", "listener_visible", "roles"}
+        and binding.keys()
+        <= {"root", "version", "codes", "listener_visible", "roles", "expected_fingerprint", "receipt"}
         and identifier(binding.get("version"))
         and strings(binding.get("codes"))
         and binding["codes"]
@@ -195,6 +196,8 @@ def load_project(code, slug, binding):
                 release_digest=release["digest"], content_digest=hashlib.sha256(manifest).hexdigest()
             )
     fingerprint_parts = [task, items, components]
+    if "receipt" in binding:
+        fingerprint_parts.append(hashlib.sha256(manifest).hexdigest())
     if identity:
         fingerprint_parts.append(identity)
         for name in ("dialect.js", "dialect-fields.js"):
@@ -202,6 +205,8 @@ def load_project(code, slug, binding):
                 hashlib.sha256(read_beneath(code, "static/" + name, 512 << 10)).hexdigest()
             )
     fingerprint = hashlib.sha256(encode(fingerprint_parts).encode()).hexdigest()
+    # Check these exact in-memory items before init_projects opens the database.
+    check(binding.get("expected_fingerprint", fingerprint) == fingerprint, f"{slug} 内容与审核记录不一致")
     return {
         "identity": identity,
         "id": slug,

@@ -195,6 +195,8 @@ def review(cfg, pr, path):
         # gate.review_input uses the single-project shorthand only for one review.
         # Keep the actual project in the record even when requiring both opinions.
         record["data_mode"] = data_mode(cfg, pr, project)
+        if record["data_mode"] == "frozen":
+            record["waiting_for_pack"] = True
         single = project if not record["data_mode"] else None
         lenses = ("primary",) if single else ("primary", "secondary")
         inputs = {"pr": str(number), "base": base, "head": head, "mode": "local"}
@@ -341,6 +343,7 @@ def ready(cfg, record, path):
         rule = publishing.authorized(cfg, record["project"], record["uid"])
         if "publication" not in record:
             record["publication"] = publishing.prepare(cfg, record, gate.git)
+            record.pop("waiting_for_pack", None)
             save(path, record)
         publishing.check(record["publication"]["rule"] == rule)
         publishing.recheck(cfg, record)
@@ -377,23 +380,53 @@ def deployed(cfg, base):
         return False
 
 
-def expired(path, record):
+def expired(path, record, revoked=False):
+    """Revoke remote signals on polling. GitHub commit statuses have no local TTL.
+    An offline node cannot prevent a manual GitHub merge. Only a confirmed
+    in-window automatic squash can supply the trusted local release receipt.
+    """
     now = time.time()
-    if record["created"] <= now < int(record["created"] + gate.DAY):
+    if not revoked and record["created"] <= now < int(record["created"] + gate.DAY):
         return False
     # Never revoke another PR's attestation on a shared head.
     if record.get("data_attempt"):
         repo = record["repo"]
         rows = api(repo, f"/commits/{record['head']}/statuses?per_page=100")
+        message = "Private approval expired or withdrawn. Refresh the PR."
+        # Check both contexts independently. A data failure or another PR's
+        # data attestation does not clear a stale required review.
+        signal = next((s for s in rows if s["context"] == gate.STATUS), None)
+        if (
+            signal
+            and signal["state"] == "success"
+            and signal["creator"]["login"] == "github-actions[bot]"
+            and run_result(
+                repo,
+                signal["target_url"],
+                "review",
+                "workflow_dispatch",
+                record["base"],
+                record["head"],
+                record["base"],
+                record["pr"],
+            )
+        ):
+            # Revoke the required review first. A failed API call leaves the
+            # record retryable until both statuses have been withdrawn.
+            api(
+                repo,
+                f"/statuses/{record['head']}",
+                "POST",
+                dict(context=gate.STATUS, state="failure", description=message),
+            )
         latest = next((s for s in rows if s["context"] == "workbench-data"), None)
-        message = attestation(record)
         if (
             latest
-            and latest["description"] == message
+            and latest["description"] == attestation(record)
             and latest["state"] == "success"
             and latest["creator"]["login"] == repo.split("/")[0]
         ):
-            data_status(repo, path, record, "failure", "Expired private approval, refresh the PR")
+            data_status(repo, path, record, "failure", message)
     record["stage"] = "expired"
     save(path, record)
     return True
@@ -508,30 +541,63 @@ def merge_locked(cfg, pr, path, record):
     if expired(path, record):
         return
     # Require a protected, up-to-date base. GitHub also checks head at merge time.
-    record["stage"] = "merge-requested"
+    record.update(stage="merge-in-flight", merge_started=time.time())
     save(path, record)
+    if expired(path, record):
+        return
     result = api(repo, f"/pulls/{number}/merge", "PUT", {"sha": head, "merge_method": "squash"})
-    record["merge_sha"] = result.get("sha")
-    record["stage"] = "merged" if result.get("merged") is True else "merge-refused"
+    confirmed_at = time.time()
+    if (
+        result.get("merged") is True
+        and gate.SHA.fullmatch(result.get("sha") or "")
+        and record["created"] <= record["merge_started"] <= confirmed_at < int(record["created"] + gate.DAY)
+    ):
+        record.update(stage="merged", merge_confirmed=confirmed_at, merge_sha=result["sha"])
+    else:
+        record["stage"] = "merge-refused"
     save(path, record)
 
 
 def run_once(cfg):
     repo = cfg["repo"]
     pending = []
+    first = None
     for pr in open_pulls(repo):
-        if pr["draft"] or not cfg["authors"].get(str(pr["user"]["id"])):
-            continue
         number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
         gate.validate_refs(number, base, head)
-        gate.check_pr(pr, repo, base, head)
         path = cfg["state"] / f"{number}-{base}-{head}.json"
-        if not path.exists():
-            review(cfg, pr, path)
-            return
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if cfg["auto_merge"] and record["stage"] == "pending-checks":
+        record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        uid = str(pr["user"]["id"])
+        grants = cfg["authors"].get(uid, [])
+        # Also sweep manual or paused approvals and removed collaborators.
+        # A newly discovered PR must not starve previously issued approvals.
+        if record and record.get("data_attempt") and record["stage"] not in ("expired", "merged"):
+            project = record["project"]
+            revoked = (
+                uid != record["uid"]
+                or not allowed(grants, project)
+                or record["data_mode"] != data_mode(cfg, pr, project)
+            )
+            if "publication" in record:
+                revoked |= record["publication"]["rule"] != cfg.get("publish", {}).get("projects", {}).get(
+                    project
+                )
+            try:
+                if expired(path, record, revoked):
+                    continue
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # Retry withdrawal next poll without blocking other PRs.
+                print(f"PR-{number}: could not withdraw stale approval", file=sys.stderr)
+                continue
+        if pr["draft"] or not grants:
+            continue
+        gate.check_pr(pr, repo, base, head)
+        if not record:
+            first = first or (pr, path)
+        elif cfg["auto_merge"] and record["stage"] == "pending-checks":
             pending.append((path.stat().st_mtime, pr, path, record))
+    if first:
+        return review(cfg, *first)
     if pending:
         _, pr, path, record = min(pending, key=lambda s: s[0])
         path.touch()
@@ -547,6 +613,8 @@ def main():
     os.environ.update(
         GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GH_PROMPT_DISABLED="1"
     )
+    if cfg.get("publish"):
+        publishing.prune(cfg)
     with (cfg["state"] / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

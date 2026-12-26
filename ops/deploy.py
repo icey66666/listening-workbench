@@ -129,21 +129,21 @@ def release_for(cfg, approval):
     bindings = state / "bindings"
     bindings.mkdir(mode=0o700, exist_ok=True)
     frozen = bindings / (sha + ".json")
-    if sha != current:
+    # The deploy lock serializes all writers. Never regenerate an existing SHA's mapping.
+    if os.path.lexists(frozen):
+        require(frozen.is_file() and not frozen.is_symlink(), "Invalid frozen release")
+    elif sha != current:
         active = Path(cfg["runtime"]) / "projects.json"
         temp = frozen.with_suffix(".tmp")
         private_review = state / "review.json"
         has_grants = private_review.exists() and "publish" in publishing.load(private_review)
         require(cfg.get("publisher", False) is has_grants, "Inconsistent publication configuration")
         if has_grants:
-
-            def read_pr(number):
-                return json.loads(run("gh", "api", f"repos/{repo}/pulls/{number}"))
-
-            mapping = publishing.compose(cfg, git, current, sha, target, read_pr)
+            mapping = publishing.compose(cfg, git, current, sha, target)
             temp.write_text(json.dumps(mapping, ensure_ascii=False) + "\n", encoding="utf-8")
         else:
             temp.write_bytes(active.read_bytes() if active.exists() else b"{}")
+        require(not os.path.lexists(frozen), "Concurrent release binding")
         temp.replace(frozen)
     return target
 
@@ -216,7 +216,7 @@ def rehearse(config, cfg, release):
         frozen = Path(cfg["state"]) / "bindings" / (release.name + ".json")
         effective = None
         if frozen.exists():
-            effective = publishing.restricted(cfg, publishing.load(frozen))
+            effective = publishing.restricted(cfg, publishing.load(frozen), release=release.name)
             (temp / "projects.json").write_text(json.dumps(effective), encoding="utf-8")
         if release.name == "legacy":
             (temp / "projects.json").unlink(missing_ok=True)
@@ -304,7 +304,7 @@ def switch(link, release):
 
 def deploy(cfg, release, *, rollback=False, rehearsed=None):
     if publishing.configured(cfg) and release.name != "legacy":
-        active = publishing.check_snapshot(cfg, release, activating=True)
+        active = publishing.check_snapshot(cfg, release, activating=not rollback)
         require(active == rehearsed, "Project permissions changed after rehearsal")
     state = Path(cfg["state"])
     link = state / "current"

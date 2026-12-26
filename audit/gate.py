@@ -256,9 +256,10 @@ def actions(command):
     need(env["GITHUB_SHA"] == base, "Review policy must match current base")
     pr = api(f"/pulls/{number}")
     check_pr(pr, repo, base, head)
-    external = env.get("WORKBENCH_PRIVATE_DATA") == "true" and pr["user"]["login"] != owner
-    private = external or args.get("data_check") == "required"
-    need(not private or mode == "local", "External studies require node-side review")
+    external = pr["user"]["login"] != owner
+    required = args.get("data_check") == "required"
+    need(args.get("data_check") in (None, "", "auto", "required"), "Invalid data policy")
+    need(not (external or required) or mode == "local", "External studies require node-side review")
     if command == "finish":
         rounds = int(env["ROUNDS"])
         need(mode == "codex", "Not a hosted review")
@@ -269,12 +270,22 @@ def actions(command):
         return
     status(head, "pending", "Validating the exact base and head revisions")
     project, _ = patch(number, base, head)
+    # An unclassified patch may include a study plus unrelated files, a
+    # deletion or multiple studies. Never drop a data check on that path.
+    if not project and (
+        required
+        or external
+        and git("diff", "--no-renames", "--name-only", "-z", base, head, "--", "evaluations")
+    ):
+        status(head, "failure", "Submit one evaluation separately for private data review")
+        raise ValueError("Data approval requires an isolated evaluation")
+    private = required or (external and project is not None)
     rounds = 1 if project and not private else 2
     if mode == "local":
         texts = [args["primary"]]
         if args.get("secondary"):
             texts.append(args["secondary"])
-        publish(number, base, head, rounds, texts, private=bool(private and project))
+        publish(number, base, head, rounds, texts, private=private)
         return
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"pr={number}\nbase={base}\nhead={head}\nrounds={rounds}\n")

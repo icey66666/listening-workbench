@@ -6,7 +6,6 @@ committed rows can be recovered. No HTTP route or collaborator grant is added.
 
 import argparse
 from contextlib import closing
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -19,43 +18,63 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ops.deploy import healthy
-from ops.retention import directory, PACK, records, require
+from ops.retention import config as read_config
+from ops.retention import locked, directory, PACK, records, require
 
 
 def export(state, project, version):
     state = directory(state)
     require(re.fullmatch("[a-z0-9][a-z0-9_-]{0,79}", project))
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", version))
-    config = json.loads((state / "deploy.json").read_text())
     # All deployments and rollbacks hold this lock through service restart.
     # Verify the listening worker agrees with the active binding before reading.
-    with (state / "deploy.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock_path = state / "deploy.lock"
+    with locked(lock_path) as fd:
+        config = read_config(state / "deploy.json")
+
+        def verify():
+            require(os.path.samestat(os.fstat(fd), lock_path.lstat()) and os.fstat(fd).st_nlink == 1)
+            require((state / "current").resolve(strict=True).name == live)
+            require(read_config(binding) == active)
+
         live = (state / "current").resolve(strict=True).name
         require(re.fullmatch("[0-9a-f]{40}", live))
-        active = json.loads((state / "bindings" / (live + ".json")).read_text())
-        require(active.get(project, {}).get("version") != version)
+        binding = state / "bindings" / (live + ".json")
+        active = read_config(binding)
+        spec = active.get(project)
+        require(isinstance(spec, dict) and isinstance(spec.get("version"), str))
+        require(
+            re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", spec["version"]) and spec["version"] != version
+        )
         healthy(config["port"], live, seconds=5)
-        return _write(state, config, project, version)
+        verify()
+        return _write(state, config, project, version, verify, spec)
 
 
-def _write(state, config, project, version):
-    policy = json.loads((state / "review.json").read_text())["publish"]
+def _write(state, config, project, version, verify, spec):
+    policy = read_config(state / "review.json")["publish"]
     require(config["publisher"] is True and Path(config["state"]) == state)
     require(project in policy["projects"])
     vault = directory(policy["vault"])
+    live_root = Path(spec["root"])
+    require(live_root.parent == vault and PACK.fullmatch(live_root.name))
     roots = {
         Path(data[project]["root"])
         for _, _, data in records(state / "bindings")
         if project in data and data[project]["version"] == version
     }
-    require(len(roots) == 1)
-    root = roots.pop()
-    require(root.parent == vault and PACK.fullmatch(root.name) and directory(root))
+    # Historical files can have moved within the vault. The original immutable
+    # project/version pair in SQLite, not a directory, identifies the answer rows.
+    require(roots and all(root.parent == vault and PACK.fullmatch(root.name) for root in roots))
     db = Path(config["runtime"]) / "workbench.sqlite3"
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN")
+        require(
+            conn.execute(
+                "SELECT 1 FROM project_versions WHERE project=? AND version=?", (project, spec["version"])
+            ).fetchone()
+        )
         args = project, version
         require(conn.execute("SELECT 1 FROM project_versions WHERE project=? AND version=?", args).fetchone())
         rows = conn.execute(
@@ -84,6 +103,7 @@ def _write(state, config, project, version):
                 stream.flush()
                 os.fsync(stream.fileno())
             path = dest / (Path(work).name + ".json")
+            verify()
             path.hardlink_to(tmp)
     return path
 

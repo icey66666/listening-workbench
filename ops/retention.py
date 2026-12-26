@@ -1,4 +1,9 @@
-"""Bound operator-owned staging copies. The caller holds the review lock."""
+"""Bound private staging copies. Writers hold review and deployment locks in order.
+
+The operator also serializes updates to runtime/projects.json under deploy.lock.
+A final staging lock serializes admission through promotion. There is no
+automatic retirement here. The inventory and candidate list are read-only.
+"""
 
 from contextlib import contextmanager
 import fcntl
@@ -7,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import time
@@ -27,7 +33,7 @@ def require(valid):
 
 
 @contextmanager
-def opened(path):
+def opened(path, *, runtime=False):
     p = Path(path)
     require(p.anchor == "/" and ".." not in p.parts and p.name)
     fd = os.open("/", TRAVERSE)
@@ -40,7 +46,7 @@ def opened(path):
             st = os.fstat(fd)
             require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.getuid()))
             require(not st.st_mode & 0o022 or (st.st_uid == 0 and st.st_mode & stat.S_ISVTX))
-        require(st.st_uid == os.getuid() and not st.st_mode & 0o077)
+        require(st.st_uid == os.getuid() and not st.st_mode & (0o022 if runtime else 0o077))
         yield fd
     finally:
         os.close(fd)
@@ -56,6 +62,32 @@ def directory(path):
 MAX_RECORD = 8 << 20
 
 
+def _record(fd, name):
+    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+    with os.fdopen(os.open(name, FLAGS, dir_fd=fd), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stable(st, before) and before.st_uid == os.getuid() and not before.st_mode & 0o077)
+        require(0 < before.st_size <= MAX_RECORD)
+        content = stream.read(before.st_size + 1)
+        require(len(content) == before.st_size)
+        value = json.loads(content, object_pairs_hook=unique)
+        require(isinstance(value, dict) and stable(st, os.fstat(stream.fileno())))
+        require(stable(st, os.stat(name, dir_fd=fd, follow_symlinks=False)))
+    return st, value
+
+
+def config(path):
+    # Existing runtime directories can be 0755. Only this named private file
+    # is read there. Deployment state and staging directories remain private.
+    projects = path.name == "projects.json"
+    with opened(path.parent, runtime=projects) as fd:
+        st, value = _record(fd, path.name)
+        require(not projects or stat.S_IMODE(st.st_mode) == 0o600)
+        require(os.path.samestat(os.fstat(fd), path.parent.lstat()) and stable(st, path.lstat()))
+        return value
+
+
 def records(path):
     """Callers serialize writers. Check for unexpected changes during enumeration."""
     with opened(path) as fd:
@@ -65,17 +97,7 @@ def records(path):
         for name in os.listdir(fd):
             if not name.endswith(".json"):
                 continue
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
-            with os.fdopen(os.open(name, FLAGS, dir_fd=fd), "rb") as stream:
-                before = os.fstat(stream.fileno())
-                require(stable(st, before) and before.st_uid == os.getuid() and not before.st_mode & 0o077)
-                require(0 < before.st_size <= MAX_RECORD)
-                content = stream.read(before.st_size + 1)
-                require(len(content) == before.st_size)
-                value = json.loads(content, object_pairs_hook=unique)
-                require(isinstance(value, dict) and stable(st, os.fstat(stream.fileno())))
-                require(stable(st, os.stat(name, dir_fd=fd, follow_symlinks=False)))
+            st, value = _record(fd, name)
             files[name] = st
             yield name, st.st_mtime, value
         require(set(files) == {n for n in os.listdir(fd) if n.endswith(".json")})
@@ -90,34 +112,65 @@ def reference(spec):
     return p.resolve()
 
 
-def inventory(cfg):
+def active_snapshots(state):
+    names = set()
+    for alias in ("current", "previous"):
+        link = state.parent / alias
+        require(link.is_symlink())
+        release = link.resolve(strict=True)
+        require(release.is_dir() and re.fullmatch("[a-f0-9]{40}", release.name))
+        names.add(release.name + ".json")
+    return names
+
+
+def inventory(cfg, *, for_retirement=False):
     state = directory(cfg["state"])
     vault = directory(cfg["publish"]["vault"])
     final = set()
-    for _, _, snapshot in records(state.parent / "bindings"):
+    settings = config(state.parent / "deploy.json")
+    require(settings["state"] == str(state.parent))
+    pending = config(Path(settings["runtime"]) / "projects.json")
+    # Pending bindings never expire, but are charged until published.
+    keep_until = {reference(spec): math.inf for spec in pending.values()}
+    require(all(p.parent == vault for p in keep_until if p.is_relative_to(vault)))
+    # Admission also works before a first deploy. Retirement needs positive
+    # evidence that both live and rollback bindings were included in this scan.
+    required = active_snapshots(state) if for_retirement else set()
+    found = set()
+    for filename, _, snapshot in records(state.parent / "bindings"):
+        found.add(filename)
         for spec in snapshot.values():
             root = reference(spec)
             if root.is_relative_to(vault):
                 require(root.parent == vault)
                 final.add(root)
-    keep_until = {}
+    require(required <= found)
+    if for_retirement:
+        require(required == active_snapshots(state))
     for name, modified, record in records(state):
         require(RECORD.fullmatch(name))
+        stage = record["stage"]
+        require(isinstance(stage, str))
+        merging = any(record.get(k) is not None for k in ("merge_sha", "merge_confirmed", "merge_started"))
         if "publication" not in record:
+            # Existing code-only reviews have no receipt. New frozen reviews
+            # must explicitly distinguish "not yet submitted" from a lost receipt.
+            mode = record.get("data_mode")
+            if mode == "frozen":
+                require(record.get("waiting_for_pack") is True and not merging)
+                require(stage in ("started", "error", "dispatched", "pending-checks", "expired"))
+            else:
+                require(mode in (None, "legacy") and "waiting_for_pack" not in record)
             continue
+        require("waiting_for_pack" not in record)
         root = reference(record["publication"]["spec"])
         require(root.parent == vault and PACK.fullmatch(root.name))
-        stage = record["stage"]
         # In-flight merge requests and unknown states must never expire automatically.
         deadline = math.inf
         if stage == "merged":
             final.add(root)
-        elif stage in ("expired", "merge-refused") and not record.get("merge_sha"):
+        elif stage in ("expired", "merge-refused") and not merging:
             deadline = modified + DAY
-        elif stage == "pending-checks" and not record.get("merge_sha"):
-            started = record["created"]
-            require(type(started) in (float, int) and math.isfinite(started) and started > 0)
-            deadline = max(started + DAY, modified) + DAY
         keep_until[root] = max(deadline, keep_until.get(root, 0))
     for root in vault.iterdir():
         if (PACK.fullmatch(root.name) or TEMP.fullmatch(root.name)) and root not in final:
@@ -185,9 +238,9 @@ def check_capacity(cfg, max_bytes):
 MARK = "user.listening_workbench"
 
 
-def marker(root):
+def marker(root, name=None):
     st = root.lstat()
-    return f"{st.st_dev}:{st.st_ino}:{root.name}".encode("ascii")
+    return f"{st.st_dev}:{st.st_ino}:{name or root.name}".encode("ascii")
 
 
 def claim(root):
@@ -195,3 +248,99 @@ def claim(root):
     # alone must never grant us permission to remove someone else's files.
     directory(root)
     os.setxattr(root, MARK, marker(root), os.XATTR_CREATE, follow_symlinks=False)
+
+
+def owned(root):
+    try:
+        return os.getxattr(root, MARK, follow_symlinks=False) == marker(root)
+    except OSError:
+        return False
+
+
+@contextmanager
+def locked(path):
+    with opened(path.parent) as parent:
+        fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
+        try:
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+            require(st.st_uid == os.getuid() and not st.st_mode & 0o077)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require(os.path.samestat(st, path.lstat()))
+            yield fd
+        finally:
+            os.close(fd)
+
+
+RESERVED = MARK + ".reservation"
+
+
+@contextmanager
+def staging(cfg, max_bytes):
+    """Hold admission from the capacity check through the final rename and cleanup."""
+    state = directory(cfg["state"])
+    with locked(state.parent / "staging.lock"):
+        check_capacity(cfg, max_bytes)
+        vault = directory(cfg["publish"]["vault"])
+        path = vault / ("wbtemp-" + secrets.token_hex(16))
+        path.mkdir(mode=0o700)
+        before = path.lstat()
+        try:
+            claim(path)
+            os.setxattr(path, RESERVED, str(max_bytes).encode(), os.XATTR_CREATE, follow_symlinks=False)
+            yield path
+        finally:
+            require(os.path.samestat(before, path.lstat()))
+            shutil.rmtree(path)
+
+
+def finish_copy(path):
+    """Finalize storage only. A pack name confers no right to serve any data."""
+    path = directory(path)
+    require(TEMP.fullmatch(path.name) and owned(path))
+    budget = int(os.getxattr(path, RESERVED, follow_symlinks=False))
+    require(set(os.listdir(path)) == {"data"} and size(path.parent, path) <= budget)
+    source = directory(path / "data")
+    require(MARK not in os.listxattr(source) and stat.S_ISREG((source / "manifest.jsonl").lstat().st_mode))
+    before = source.lstat()
+    destination = path.parent / ("wbpack-" + secrets.token_hex(16))
+    require(not os.path.lexists(destination))
+    # Commit the final name and inode to the data child before making that
+    # name visible. A crash on either side leaves an identifiable copy.
+    os.setxattr(source, MARK, marker(source, destination.name), os.XATTR_CREATE, follow_symlinks=False)
+    os.removexattr(path, RESERVED, follow_symlinks=False)
+    source.rename(destination)
+    try:
+        require(os.path.samestat(before, destination.lstat()) and size(path.parent, destination) <= budget)
+        require(owned(destination))
+        return destination
+    except BaseException:
+        if os.path.samestat(before, destination.lstat()) and not os.path.lexists(source):
+            destination.rename(source)
+        raise
+
+
+def candidates(cfg):
+    """Return a read-only inventory of stale, marked copies, never delete them.
+
+    Callers must serialize review, deployment and staging in that order for a
+    consistent view. The returned identities are valid only under those locks.
+    The reviewer alone can declare a pending review expired.
+    """
+    state = directory(cfg["state"])
+    require(state.name == "review-state")
+    vault = directory(cfg["publish"]["vault"])
+    now = time.time()
+
+    def due():
+        return {p for p, deadline in inventory(cfg, for_retirement=True) if now > deadline and owned(p)}
+
+    roots = {p: p.lstat() for p in due()}
+    for root in roots:
+        if PACK.fullmatch(root.name):
+            require(stat.S_ISREG((root / "manifest.jsonl").lstat().st_mode))
+        size(vault, root)
+    if roots:
+        require(roots.keys() == due())
+        require(all(stable(st, root.lstat()) for root, st in roots.items()))
+    return roots

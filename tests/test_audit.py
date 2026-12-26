@@ -126,7 +126,7 @@ class ReviewGateTests(unittest.TestCase):
             }
             with (
                 patch.dict(os.environ, env),
-                patch.object(gate, "api", return_value=PR),
+                patch.object(gate, "api", return_value=dict(PR, user={"login": "owner"})),
                 patch.object(gate, "patch", return_value=("task" if rounds == 1 else None, "test")),
                 patch.object(
                     gate,

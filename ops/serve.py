@@ -66,7 +66,7 @@ def main():
             # A previous release might grant a now-revoked role. Always narrow
             # the effective view at process startup without rewriting history.
             snapshot = publishing.load(binding)
-            effective = publishing.restricted(cfg, snapshot)
+            effective = publishing.restricted(cfg, snapshot, release=release.name)
             if effective != snapshot:
                 tmp = stack.enter_context(tempfile.NamedTemporaryFile("w", dir=state))
                 json.dump(effective, tmp)

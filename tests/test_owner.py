@@ -59,12 +59,26 @@ class OwnerTest(unittest.TestCase):
         self.output = self.enterContext(patch("builtins.print"))
 
     def initialize(self):
-        return self.manage("init", vault=str(self.vault))
+        return self.manage("init", vault=str(self.vault), confirm_current_roles=self.snapshot.stem)
 
     def manage(self, command, **kwargs):
         with owner.locked(self.state):
             owner.manage(self.state, argparse.Namespace(command=command, **kwargs))
         return owner.load(self.config)
+
+    def test_unverified_legacy_grants_are_never_reconstructed(self):
+        historical = self.snapshot.with_name("b" * 40 + ".json")
+        write(historical, owner.load(self.manual))
+        write(
+            self.manual.parent / "credentials.json",
+            {"codes": [dict(id="a", role="annotator"), dict(id="b", role="developer")]},
+        )
+        for value in (None, historical.stem):
+            with self.assertRaises(SystemExit):
+                self.manage("init", vault=str(self.vault), confirm_current_roles=value)
+        self.initialize()
+        cfg = owner.load(self.state / "deploy.json")
+        self.assertEqual(owner.publishing.check_snapshot(cfg, self.state / historical.stem), {})
 
     def test_roles_frozen_for_pre_migration_rollback(self):
         self.initialize()

@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import os
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from audit import gate
-from core.projects import load_project
+from core.projects import init_projects, load_project
 from ops import publishing, deploy
 from run import lines, sample, write
 from hashlib import sha256
@@ -149,20 +150,30 @@ class PublishingTests(unittest.TestCase):
         self.git("commit", "--amend", "-qm", "Arbitrary squash message")
         commit = self.git("rev-parse", "HEAD")
         path = self.records / "{pr}-{base}-{head}.json".format(**record)
-        write(path, dict(record, publication=proof, stage="merged", merge_sha=commit))
+        write(
+            path,
+            dict(
+                record,
+                publication=proof,
+                stage="merged",
+                merge_sha=commit,
+                created=1000,
+                merge_started=1001,
+                merge_confirmed=1002,
+            ),
+        )
         return path
 
     def snapshot(self, commit, mapping):
         write(self.snapshots / (commit + ".json"), mapping)
 
-    def compose(self, current=None, read_pr=None):
+    def compose(self, current=None):
         return publishing.compose(
             self.settings,
             self.git,
             current or self.base,
             self.git("rev-parse", "HEAD"),
             self.code,
-            read_pr or self.fail,
         )
 
     def test_independent_publications_and_future_releases_keep_private_copies(self):
@@ -200,6 +211,50 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(len(item["components"]), 3)
         self.assertEqual(item["fingerprint"], publishing.load(path)["publication"]["fingerprint"])
 
+    def test_startup_ignores_other_reviews_and_checks_the_same_loaded_bytes(self):
+        evidence = publishing.load(self.merge(self.request()))
+        saved = self.compose()
+        (self.records / "unrelated.json").write_text("{")
+        view = publishing.restricted(self.settings, saved)
+        spec = view["first"]
+        self.assertEqual(load_project(self.code, "first", spec)["fingerprint"], spec["expected_fingerprint"])
+        sample(Path(spec["root"]) / "a.wav", 880)
+        with self.assertRaises(ValueError):
+            publishing.check_content(evidence["publication"])
+        write(self.inbox / "projects.json", {"first": spec})
+        with patch.dict(os.environ, WORKBENCH_BINDINGS=str(self.inbox / "projects.json")):
+            with self.assertRaisesRegex(ValueError, "审核记录"):
+                init_projects(self.code, self.inbox, self.fail, self.fail, self.fail)
+
+    def test_redeploy_retains_original_binding_and_applies_current_ceiling(self):
+        self.merge(self.request())
+        sha = self.git("rev-parse", "HEAD")
+        release = self.state / "releases" / sha
+        release.mkdir(parents=True)
+        self.snapshot(sha, self.compose())
+        snapshot = self.snapshots / (sha + ".json")
+        before = snapshot.read_bytes()
+        deploy.switch(self.state / "current", release)
+        deploy.switch(self.state / "current", TRUSTED)
+        write(
+            Path(self.settings["runtime"]) / "projects.json",
+            {"manual": dict(root=str(self.inbox), version="future", codes=["rate"])},
+        )
+
+        def run(*args):
+            if args[0] == "gh":
+                return json.dumps(
+                    {"workflow_runs": [dict(head_sha=sha, conclusion="success", head_branch="main")]}
+                )
+            return sha if "rev-parse" in args else ""
+
+        with patch.object(deploy, "run", run), patch.object(publishing, "compose", self.fail):
+            self.assertEqual(deploy.release_for(self.settings, sha), release)
+        self.assertEqual(snapshot.read_bytes(), before)
+        view = publishing.check_snapshot(self.settings, release)
+        self.assertEqual(set(view), {"first"})
+        self.assertEqual(view["first"]["version"], "v1")
+
     def test_previous_version_must_not_be_reused(self):
         record = self.request()
         with closing(sqlite3.connect(Path(self.settings["runtime"]) / "workbench.sqlite3")) as db:
@@ -218,17 +273,10 @@ class PublishingTests(unittest.TestCase):
         write(path, dict(evidence, merge_sha=evidence["head"]))
         with self.assertRaises(ValueError):
             self.compose()
-        write(path, dict(evidence, stage="merge-requested"))
-        pr = dict(
-            merged=True,
-            merge_commit_sha=evidence["merge_sha"],
-            head=dict(sha=evidence["head"]),
-            base=dict(ref="main", repo=dict(full_name=REPO)),
-            user=dict(id=11),
-        )
-        with self.assertRaises(ValueError):
-            self.compose(read_pr=lambda n: dict(pr, user=dict(id=22)))
-        self.assertIn("first", self.compose(read_pr=lambda n: pr))
+        for change in [dict(stage="merge-in-flight"), dict(merge_confirmed=100000)]:
+            write(path, evidence | change)
+            with self.assertRaises(ValueError):
+                self.compose()
         write(path, evidence)
         self.cfg["publish"]["projects"]["first"]["enabled"] = False
         write(self.state / "review.json", self.cfg)
@@ -257,10 +305,11 @@ class PublishingTests(unittest.TestCase):
         spec = self.manual["manual"]
         for update in [dict(codes="developer"), dict(listener_visible="false"), dict(root=str(alias))]:
             write(Path(self.settings["runtime"]) / "projects.json", {"manual": spec | update})
-            with self.assertRaises(ValueError):
-                publishing.restricted(self.settings, before)
+            self.assertEqual(set(publishing.restricted(self.settings, before)), {"first"})
             with self.assertRaises(ValueError):
                 self.compose()
+        (Path(self.settings["runtime"]) / "projects.json").write_text("{")
+        self.assertEqual(set(publishing.restricted(self.settings, before)), {"first"})
         write(Path(self.settings["runtime"]) / "projects.json", self.manual)
         with self.assertRaises(ValueError):
             publishing.restricted(self.settings, {"second": before["first"]})
@@ -362,7 +411,9 @@ class PublishingTests(unittest.TestCase):
             self.assertEqual(view["first"]["codes"], ["dev", "rate"])
             seen.append(version)
             if active == new:
+                (runtime / "projects.json").write_text("{")
                 raise RuntimeError("simulated startup failure")
+            self.assertNotIn("manual", view)
 
         with (
             patch.object(deploy, "snapshot"),

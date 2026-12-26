@@ -23,8 +23,10 @@ on:
         required: true
         options: [local, codex]
       data_check:
-        description: Require owner attestation for a managed study even when submitted by the owner
-        type: string
+        description: External studies always require attestation. Select required for an owner-managed study.
+        type: choice
+        options: [auto, required]
+        default: auto
       primary:
         description: Primary JSON report in local mode
         type: string
@@ -33,8 +35,6 @@ on:
         type: string
 
 permissions: {}
-env:
-  WORKBENCH_PRIVATE_DATA: "true"
 concurrency:
   group: review-${{ inputs.pr }}
   cancel-in-progress: false

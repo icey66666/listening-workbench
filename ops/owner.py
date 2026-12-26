@@ -64,7 +64,8 @@ def manual_bindings(path):
         need(publishing.SLUG.fullmatch(slug) and isinstance(spec, dict), message)
         codes, version = spec.get("codes"), spec.get("version")
         need(
-            spec.keys() <= {"root", "codes", "version", "listener_visible", "roles"}
+            spec.keys()
+            <= {"root", "codes", "version", "listener_visible", "roles", "expected_fingerprint", "receipt"}
             and isinstance(spec.get("root"), str)
             and Path(spec["root"]).is_absolute()
             and isinstance(version, str)
@@ -101,7 +102,7 @@ def check_manual(state, runtime):
     need(manual_bindings(path) == snapshot, "手工项目配置与线上版本不同，请先核对待发布变更")
 
 
-def initialize(state, cfg, settings, publish):
+def initialize(state, cfg, settings, publish, confirmed=None):
     # Both services are locked. Preserve the original inode so rollback works even
     # on a full disk. The deployment switch is the commit point for both files.
     review, deploy, backup = state / "review.json", state / "deploy.json", state / INIT_BACKUP
@@ -116,8 +117,11 @@ def initialize(state, cfg, settings, publish):
         need("publish" not in cfg and not settings.get("publisher"), "请勿重复初始化")
     runtime = Path(settings["runtime"])
     check_manual(state, runtime)
+    current = (state / "current").resolve(strict=True).name
     roles = publishing.credentials(runtime)
-    for spec in manual_bindings(runtime / "projects.json").values():
+    for spec in publishing.manual_rules(runtime, Path(publish["vault"]), {}, strict=True).values():
+        if "roles" not in spec:
+            need(confirmed == current, "请核对当前授权与角色后指定 --confirm-current-roles 和完整线上 SHA")
         publishing.pin(spec, roles)
     if settings.get("publisher") is True:
         need("publish" in cfg, "请核对两份配置")
@@ -129,7 +133,7 @@ def initialize(state, cfg, settings, publish):
     try:
         sync_directory(state)
         write(review, cfg | {"publish": publish})
-        write(deploy, settings | {"publisher": True, "legacy_roles": roles})
+        write(deploy, settings | {"publisher": True, "legacy_roles": roles, "legacy_sha": current})
     except BaseException:
         if load(deploy).get("publisher") is not True:
             if backup.samefile(review):
@@ -252,7 +256,7 @@ def manage(state, args):
                 "请核对交付目录根路径",
             )
             publish["inbox_base"] = str(base)
-        initialize(state, cfg, settings, publish)
+        initialize(state, cfg, settings, publish, getattr(args, "confirm_current_roles", None))
         return
     need(not (state / INIT_BACKUP).exists(), "上次初始化中断，请按原参数重试 init")
     projects = cfg["publish"]["projects"]
@@ -308,6 +312,7 @@ def main():
     init = commands.add_parser("init")
     init.add_argument("--vault", required=True)
     init.add_argument("--inbox-base")
+    init.add_argument("--confirm-current-roles", help="已核对当前手工项目的访问码角色，填写线上完整 SHA")
     for name in ("pause", "resume"):
         commands.add_parser(name).add_argument("--project", required=True)
     add = commands.add_parser("grant")

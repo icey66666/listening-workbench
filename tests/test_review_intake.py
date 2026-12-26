@@ -39,7 +39,7 @@ class ReviewIntakeTests(unittest.TestCase):
 
     def reply(self, repo, path, method="GET", payload=None):
         response = self.local.reply(repo, path, method, payload)
-        if method == "POST" and path == f"/statuses/{fixture.HEAD}":
+        if method == "POST" and payload.get("context") == "workbench-data":
             self.data.insert(0, dict(payload, creator={"login": "owner"}))
         if "/statuses?" in path:
             response.extend(self.data)
@@ -50,7 +50,7 @@ class ReviewIntakeTests(unittest.TestCase):
             return dict(response, conclusion="failure")
         if method == "PUT":
             record = self.record()
-            self.assertEqual(record["stage"], "merge-requested")
+            self.assertEqual(record["stage"], "merge-in-flight")
             if record["data_mode"] == "frozen":
                 self.assertEqual(record["publication"], self.proof)
             else:
@@ -138,7 +138,6 @@ class ReviewIntakeTests(unittest.TestCase):
             patch.dict(
                 os.environ,
                 GITHUB_EVENT_NAME="workflow_dispatch",
-                WORKBENCH_PRIVATE_DATA="true",
                 GITHUB_EVENT_PATH=str(event),
                 GITHUB_REPOSITORY=fixture.REPO,
                 GITHUB_REPOSITORY_OWNER="owner",
@@ -230,6 +229,32 @@ class ReviewIntakeTests(unittest.TestCase):
             self.assertEqual(self.signals(), ["success", "PUT"])
         self.assertEqual(self.prepare.call_count, 2)
 
+        # A mixed patch loses the single-project classification. Even two
+        # reports must not silently bypass the data policy in that case.
+        git("switch", "--quiet", "--detach", head)
+        (repo / "guide.md").write_text("docs")
+        git("add", "guide.md")
+        git(*commit, "-m", "Mixed")
+        head = git("rev-parse", "HEAD").decode().strip()
+        git("update-ref", "refs/pull/12/head", head)
+        git("switch", "--quiet", "--detach", base)
+        pr["head"]["sha"] = head
+        good = json.dumps(dict(passing, head=head))
+        signals.clear()
+        for login, policy, ok in (
+            ("colleague", "auto", False),
+            ("colleague", "required", False),
+            ("owner", "required", False),
+            ("owner", "auto", True),
+        ):
+            with self.subTest(login=login, policy=policy):
+                pr["user"]["login"] = login
+                inputs = dict(dispatch, head=head, data_check=policy, primary=good, secondary=good)
+                event.write_text(json.dumps({"inputs": inputs}))
+                with nullcontext() if ok else self.assertRaisesRegex(ValueError, "isolated evaluation"):
+                    review.gate.actions("plan")
+                self.assertEqual(statuses[-1]["state"], "success" if ok else "failure")
+
     def test_legacy_manual_review_still_attests_to_existing_grant(self):
         self.local.state.unlink()
         with patch.dict(fixture.PR, user={"login": "contributor", "id": 123}):
@@ -238,6 +263,107 @@ class ReviewIntakeTests(unittest.TestCase):
         self.assertEqual(self.signals(), ["success", "POST"])
         self.assertIn(" legacy until ", self.data[0]["description"])
         self.prepare.assert_not_called()
+        self.local.events.clear()
+        with (
+            patch.dict(fixture.PR, user={"login": "contributor", "id": 123}),
+            patch.object(review.time, "time", return_value=int(self.record()["created"] + review.gate.DAY)),
+        ):
+            review.run_once(dict(self.local.cfg, auto_merge=False))
+            review.run_once(dict(self.local.cfg, auto_merge=False))
+        self.assertEqual(
+            [(p["context"], p["state"]) for _, _, p in self.local.events],
+            [("workbench-review", "failure"), ("workbench-data", "failure")],
+        )
+        self.assertEqual(self.record()["stage"], "expired")
+
+    def test_failed_revocation_retries_without_blocking_other_reviews(self):
+        self.recheck.side_effect = lambda *_: setattr(self, "ci_success", False)
+        review.run_once(self.cfg)
+        deadline = self.record()["created"] + review.gate.DAY
+
+        def outage(repo, path, method="GET", payload=None):
+            if path.startswith("/pulls?"):
+                return [dict(fixture.PR, number=13), fixture.PR]
+            if method == "POST":
+                raise TimeoutError
+            return self.reply(repo, path, method, payload)
+
+        self.local.api.side_effect = outage
+        with (
+            patch.object(review.time, "time", return_value=deadline),
+            patch.object(sys, "stderr"),
+            patch.object(review, "review") as review_next,
+        ):
+            review.run_once(self.cfg)
+            self.assertEqual(review_next.call_args.args[1]["number"], 13)
+            self.assertEqual(self.record()["stage"], "pending-checks")
+            self.local.api.side_effect = self.reply
+            review.run_once(self.cfg)
+        self.assertEqual(self.record()["stage"], "expired")
+        self.assertEqual(self.signals(), ["success", "POST", "failure"])
+
+    def test_revocation_preserves_another_pr_review_on_same_head(self):
+        self.prepare.side_effect = [review.intake.MissingRequest(), self.proof]
+        review.run_once(self.cfg)
+        self.mergeable = "unstable"
+        review.run_once(self.cfg)
+        self.assertEqual(self.signals(), ["pending", "success"])
+
+        def other_pr(repo, path, method="GET", payload=None):
+            result = self.reply(repo, path, method, payload)
+            if path == "/actions/runs/1":
+                result["display_title"] = result["display_title"].replace("PR-12", "PR-13")
+            return result
+
+        self.local.api.side_effect = other_pr
+        review.run_once(dict(self.cfg, authors={}))
+        self.assertEqual(self.record()["stage"], "expired")
+        self.assertEqual(self.signals(), ["pending", "success", "failure"])
+
+    def test_late_response_does_not_create_a_merge_receipt(self):
+        start = self.record()["created"]
+        clock = self.enterContext(patch.object(review.time, "time", return_value=start + 1))
+
+        def delay(repo, path, method="GET", payload=None):
+            result = self.reply(repo, path, method, payload)
+            if method == "PUT":
+                clock.return_value = start + review.gate.DAY
+            return result
+
+        self.local.api.side_effect = delay
+        review.run_once(self.cfg)
+        result = self.record()
+        self.assertEqual(result["stage"], "merge-refused")
+        self.assertNotIn("merge_sha", result)
+        self.assertNotIn("merge_confirmed", result)
+
+    def test_prune_runs_before_review_lock_only_when_enabled(self):
+        events = []
+
+        def prune(cfg):
+            with (cfg["state"] / "lock").open("a") as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append("prune")
+
+        def tick(cfg):
+            with (cfg["state"] / "lock").open("a") as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append("run")
+
+        with (
+            patch.object(sys, "argv", ["review", "--config", str(self.local.config)]),
+            patch.dict(os.environ),
+            patch.object(os, "umask"),
+            patch.object(review.publishing, "prune", side_effect=prune),
+            patch.object(review, "run_once", side_effect=tick),
+        ):
+            review.main()
+            settings = json.loads(self.local.config.read_text())
+            settings["publish"] = self.cfg["publish"]
+            self.local.config.write_text(json.dumps(settings))
+            review.main()
+        self.assertEqual(events, ["run", "prune", "run"])
 
     def test_changed_data_status_requires_new_owner_proof(self):
         self.recheck.side_effect = lambda *_: setattr(self, "ci_success", False)
@@ -331,11 +457,13 @@ class ReviewIntakeTests(unittest.TestCase):
         self.prepare.side_effect = [review.intake.MissingRequest(), self.proof]
         review.run_once(self.cfg)
         self.assertEqual(self.record()["stage"], "pending-checks")
+        self.assertTrue(self.record()["waiting_for_pack"])
         self.assertEqual(self.signals(), ["pending"])
         self.mergeable = "unstable"
         review.run_once(self.cfg)
         self.assertEqual(self.signals(), ["pending", "success"])
         self.assertEqual(self.record()["publication"], self.proof)
+        self.assertNotIn("waiting_for_pack", self.record())
         self.mergeable = "clean"
         review.run_once(self.cfg)
         self.assertEqual(self.signals(), ["pending", "success", "PUT"])
@@ -376,7 +504,7 @@ class ReviewIntakeTests(unittest.TestCase):
         self.cfg["publish"]["projects"].clear()
         review.run_once(self.cfg)
         self.prepare.assert_called_once()
-        self.assertEqual(self.record()["stage"], "pending-checks")
+        self.assertEqual(self.record()["stage"], "expired")
         self.assertNotIn("PUT", self.signals())
 
     def test_status_api_outage_keeps_proof_but_cannot_request_merge(self):

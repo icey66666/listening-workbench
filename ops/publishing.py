@@ -1,6 +1,8 @@
 """Operator-side publication gates. Never execute or import code from a PR."""
 
 import contextlib
+import hashlib
+import os
 import json
 from pathlib import Path
 import re
@@ -11,8 +13,15 @@ import subprocess
 import sys
 from contextlib import closing
 
-from ops import intake
-from ops.retention import claim, records, check_capacity as reserve, directory as private
+from ops import intake, retention
+from ops.retention import (
+    RECORD,
+    DAY,
+    MAX_RECORD,
+    opened,
+    check_capacity as reserve,
+    directory as private,
+)
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 SHA = re.compile("[a-f0-9]{40}")
@@ -86,7 +95,37 @@ def outside(spec, vault):
     check(root.is_absolute() and root == root.resolve() and not root.is_relative_to(vault))
 
 
-def restricted(settings, snapshot, *, activating=False):
+def manual_rules(runtime, vault, projects, *, strict):
+    # A malformed proposal may hide a manual task but cannot prevent a
+    # restart of unrelated tasks or grant additional access on rollback.
+    errors = (ValueError, TypeError, KeyError, RuntimeError, OSError, RecursionError)
+    try:
+        manual = load(runtime / "projects.json")
+        check(isinstance(manual, dict))
+    except errors:
+        if strict:
+            raise
+        return {}
+    valid = {}
+    for slug, rule in manual.items():
+        try:
+            check(slug not in projects and "receipt" not in rule and "expected_fingerprint" not in rule)
+            outside(rule, vault)
+            scope(rule, {})
+            valid[slug] = rule
+        except errors:
+            if strict:
+                raise
+    return valid
+
+
+def confirmed(record):
+    check(record["stage"] == "merged" and SHA.fullmatch(record["merge_sha"]))
+    created = record["created"]
+    check(created <= record["merge_started"] <= record["merge_confirmed"] < int(created + DAY))
+
+
+def restricted(settings, snapshot, *, activating=False, release=None):
     """Only the manual audience is a live ceiling. Paths and versions come from the release."""
     if not configured(settings):
         return snapshot
@@ -96,25 +135,23 @@ def restricted(settings, snapshot, *, activating=False):
     vault = private(policy["vault"])
     runtime = Path(settings["runtime"])
     live = credentials(runtime)
-    manual = load(runtime / "projects.json")
     projects = policy["projects"]
-    check(isinstance(manual, dict) and not manual.keys() & projects.keys())
-    for rule in manual.values():
-        outside(rule, vault)
-        scope(rule, {})
-    # A directory name alone does not bind a pack to a project. Match the
-    # operator's original receipt, even when replaying a previous release.
-    packs = {
-        r["publication"]["spec"]["root"]: r
-        for _, _, r in records(state / "review-state")
-        if "publication" in r and r["stage"] in ("merged", "merge-requested")
-    }
+    manual = manual_rules(runtime, vault, projects, strict=False)
     effective = {}
     for slug, spec in snapshot.items():
         if slug in projects:
-            check(private(spec["root"]).parent == vault)
-            proof = packs.get(spec["root"])
-            check(proof and proof["project"] == slug and proof["publication"]["spec"] == spec)
+            check(private(spec["root"]).parent == vault and RECORD.fullmatch(spec["receipt"]))
+            # A committed receipt is immutable. Reading only the exact file
+            # also avoids racing atomic replacement of unrelated PR records.
+            with opened(state / "review-state") as fd:
+                raw = intake.read(fd, spec["receipt"], os.getuid(), MAX_RECORD)
+            proof = json.loads(raw, object_pairs_hook=intake.unique)
+            confirmed(proof)
+            check(proof["project"] == slug and proof["repo"] == cfg["repo"])
+            check(
+                proof["publication"]["spec"] == spec
+                and proof["publication"]["fingerprint"] == spec["expected_fingerprint"]
+            )
             rule = projects[slug]
             check(proof["uid"] == rule["author"])
             if activating:
@@ -122,9 +159,11 @@ def restricted(settings, snapshot, *, activating=False):
             frozen = scope(spec)
             ceiling = scope(rule)
         else:
-            outside(spec, vault)
             if slug not in manual:
                 continue
+            if "roles" not in spec and (not release or release != settings.get("legacy_sha")):
+                continue  # Historical roles cannot be inferred from current credentials.
+            outside(spec, vault)
             rule = manual[slug]
             frozen = scope(spec, settings.get("legacy_roles"))
             ceiling = scope(rule, frozen)
@@ -143,7 +182,34 @@ def check_snapshot(settings, release, *, activating=False):
     if configured(settings) and release.name != "legacy":
         state = private(settings["state"])
         snapshot = load(state / "bindings" / (release.name + ".json"))
-        return restricted(settings, snapshot, activating=activating)
+        return restricted(settings, snapshot, activating=activating, release=release.name)
+
+
+def check_content(proof):
+    """Recompute the private intake digest before granting a cached submission."""
+    uid = os.getuid()
+    budget = proof["rule"]["max_bytes"]
+    with intake.directory(None, intake.parts(proof["spec"]["root"][1:]), uid) as root:
+        manifest = intake.read(root, "manifest.jsonl", uid, min(intake.LIMIT, budget))
+        digest = hashlib.sha256(manifest)
+        budget -= len(manifest)
+        seen = {}
+        for line in manifest.splitlines():
+            if line.strip():
+                for track in json.loads(line, object_pairs_hook=intake.unique)["tracks"]:
+                    path = track["path"]
+                    if path not in seen:
+                        *parents, name = intake.parts(path)
+                        with (
+                            intake.directory(root, parents, uid)
+                            if parents
+                            else contextlib.nullcontext(root) as fd
+                        ):
+                            data = intake.read(fd, name, uid, min(intake.LIMIT, budget))
+                        seen[path] = hashlib.sha256(data).hexdigest().encode()
+                        budget -= len(data)
+                    digest.update(seen[path])
+        check(digest.hexdigest() == proof["digest"])
 
 
 def recheck(cfg, record):
@@ -165,6 +231,7 @@ def recheck(cfg, record):
     allowed = permissions(runtime, authorized(cfg, slug, record["uid"]))
     check(all(spec[key] == value for key, value in allowed.items()))
     check_version(runtime, slug, spec["version"])
+    check_content(proof)
 
 
 def authorized(cfg, slug, uid):
@@ -218,33 +285,7 @@ def check_version(runtime, slug, version, *, replay=None, required=False):
         return row is not None
 
 
-def validate(trusted, pages, slug, spec, count):
-    # Use the already deployed loader in an isolated interpreter, even for custom
-    # templates. The untrusted directory is only an argument to its data reader.
-    script = """
-import json, sys, resource
-from pathlib import Path
-resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
-resource.setrlimit(resource.RLIMIT_CPU, (120, 120))
-sys.path.insert(0, sys.argv[1])
-from core.projects import load_project
-p = load_project(Path(sys.argv[2]), sys.argv[3], json.load(sys.stdin))
-if p['renderer'] not in ('standard','custom') or len(p['items']) != int(sys.argv[4]):
-    sys.exit(2)
-if any('steps' in item and item['steps'] != p['task']['steps'] for item in p['items']):
-    sys.exit(3)
-print(p['fingerprint'])
-"""
-    result = subprocess.run(
-        [sys.executable, "-IB", "-c", script, trusted, pages, slug, str(count)],
-        input=json.dumps(spec),
-        capture_output=True,
-        text=True,
-        timeout=240,
-        env={},
-    )
-    check(result.returncode == 0 and re.fullmatch("[0-9a-f]{64}", result.stdout.strip()))
-    return result.stdout.strip()
+validate = intake.validate
 
 
 def prepare(cfg, record, git):
@@ -266,50 +307,25 @@ def prepare(cfg, record, git):
     current = (state / "current").resolve(strict=True)
     check(not (state / "paused").exists())
     check(shutil.disk_usage(vault).free > rule["max_bytes"] + (2 << 30))
-    reserve(cfg, rule["max_bytes"])
-    path = vault / ("wbtemp-" + secrets.token_hex(16))
-    path.mkdir(mode=0o700)
-    try:
-        claim(path)
-        data = intake.freeze(
-            inbox=rule["inbox"],
-            owner_uid=rule["owner_uid"],
-            project=slug,
-            pr=record["pr"],
-            head=record["head"],
-            destination=path / "data",
-            max_bytes=rule["max_bytes"],
-        )
-        previous = load(state / "bindings" / (record["base"] + ".json")).get(slug, {})
-        check(data.get("replace_version") == previous.get("version"))
+    previous = load(state / "bindings" / (record["base"] + ".json")).get(slug, {})
+
+    def make_spec(pages, data):
         check_version(runtime, slug, data["version"])
-        pages = path / "pages"
-        pages.mkdir()
         with contextlib.chdir(pages):
             tree = project_files(record, pages, git)
-        spec = dict(
+        return dict(
             root=data["root"],
             **access,
             version=data["version"],
-        )
-        fingerprint = validate(current, pages, slug, spec, data["count"])
-        destination = vault / ("wbpack-" + secrets.token_hex(16))
-        (path / "data").rename(destination)
-        claim(destination)
-        spec["root"] = str(destination)
-        return dict(
-            tree=tree,
-            spec=spec,
-            rule=rule,
-            count=data["count"],
-            fingerprint=fingerprint,
-            replace_version=data.get("replace_version"),
-        )
-    finally:
-        shutil.rmtree(path)
+            receipt="{pr}-{base}-{head}.json".format(**record),
+        ), tree
+
+    return intake.stage_submission(
+        cfg, rule, slug, record["pr"], record["head"], current, previous.get("version"), make_spec
+    )
 
 
-def receipt(cfg, slug, commit, git, read_pr):
+def receipt(cfg, slug, commit, git):
     """Resolve a squash by its exact parent and full tree, never by its title."""
     parent = git("show", "-s", "--format=%P", commit)
     tree = git("rev-parse", commit + "^{tree}")
@@ -320,27 +336,15 @@ def receipt(cfg, slug, commit, git, read_pr):
         if (
             not proof
             or record["project"] != slug
-            or record["stage"] not in ("merged", "merge-requested")
+            or record["stage"] != "merged"
+            or record.get("merge_sha") != commit
+            or path.name != proof["spec"]["receipt"]
             or proof["tree"] != tree
             or record["base"] != parent
             or record["repo"] != cfg["repo"]
         ):
             continue
-        if record["stage"] == "merged":
-            if record.get("merge_sha") != commit:
-                continue
-        else:
-            # The API may have accepted the squash just before an outage.
-            pr = read_pr(record["pr"])
-            if not (
-                pr["merged"]
-                and pr["merge_commit_sha"] == commit
-                and pr["head"]["sha"] == record["head"]
-                and pr["base"]["ref"] == "main"
-                and pr["base"]["repo"]["full_name"] == cfg["repo"]
-                and str(pr["user"]["id"]) == record["uid"]
-            ):
-                continue
+        confirmed(record)
         check(cfg["publish"]["projects"][slug]["author"] == record["uid"] == proof["rule"]["author"])
         return proof
     raise ValueError("Waiting for exact PR publication evidence")
@@ -355,17 +359,16 @@ def check_activation(cfg, runtime, slug, evidence):
         check(all(spec[key] == value for key, value in permissions(runtime, rule).items()))
 
 
-def compose(settings, git, current, sha, release, read_pr):
+def compose(settings, git, current, sha, release):
     """Merge manual projects with previously deployed and newly reviewed bindings."""
     state = private(settings["state"])
     cfg = load(state / "review.json")
     check(cfg["repo"] == settings["repo"] and Path(cfg["state"]) == state / "review-state")
     runtime = Path(settings["runtime"])
-    manual = load(runtime / "projects.json")
     previous = load(state / "bindings" / (current + ".json"))
     projects = cfg["publish"]["projects"]
     vault = private(cfg["publish"]["vault"])
-    check(isinstance(manual, dict) and not manual.keys() & projects.keys())
+    manual = manual_rules(runtime, vault, projects, strict=True)
     baseline = credentials(runtime) | settings.get("legacy_roles", {})
     for slug, spec in manual.items():
         prior = previous.get(slug, {}).get("roles", {})
@@ -386,9 +389,9 @@ def compose(settings, git, current, sha, release, read_pr):
         # After rollback, allow crossing earlier versions only when the database
         # confirms the exact frozen releases were already activated.
         for prior in older:
-            proof = receipt(cfg, slug, prior, git, read_pr)
+            proof = receipt(cfg, slug, prior, git)
             check_version(runtime, slug, proof["spec"]["version"], replay=proof["fingerprint"], required=True)
-        evidence = receipt(cfg, slug, latest, git, read_pr)
+        evidence = receipt(cfg, slug, latest, git)
         spec = evidence["spec"]
         check(private(spec["root"]).parent == vault)
         check(
@@ -398,3 +401,25 @@ def compose(settings, git, current, sha, release, read_pr):
         manual[slug] = spec
     restricted(settings, manual, activating=True)
     return manual
+
+
+def prune(cfg):
+    """Retire only marked operator temporaries while all writers are excluded."""
+    if not cfg.get("publish") or not shutil.rmtree.avoids_symlink_attacks:
+        return
+    try:
+        state = private(cfg["state"])
+        with (
+            retention.locked(state / "lock"),
+            retention.locked(state.parent / "deploy.lock"),
+            retention.locked(state.parent / "staging.lock"),
+            retention.opened(cfg["publish"]["vault"]) as fd,
+        ):
+            for root, st in retention.candidates(cfg).items():
+                check(
+                    retention.owned(root)
+                    and intake.stable(st, os.stat(root.name, dir_fd=fd, follow_symlinks=False))
+                )
+                shutil.rmtree(root.name, dir_fd=fd)
+    except retention.ERRORS:
+        return
