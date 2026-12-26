@@ -119,13 +119,13 @@ class RetentionTests(unittest.TestCase):
             self.assertEqual(list(self.vault.iterdir()), [])
 
     def test_interrupted_rename_is_recognized_before_any_later_write(self):
-        rename = Path.rename
+        rename = r.exclusive_move
 
         def crash(source, destination):
             rename(source, destination)
             raise SystemExit
 
-        with patch.object(Path, "rename", crash), self.assertRaises(SystemExit):
+        with patch.object(r, "exclusive_move", crash), self.assertRaises(SystemExit):
             self.submit()
         (pack,) = self.vault.iterdir()
         self.assertTrue(r.owned(pack))

@@ -14,7 +14,7 @@ import secrets
 import shutil
 import stat
 
-from ops.intake import unique, stable, TRAVERSE, FLAGS
+from ops.intake import exclusive_move, unique, stable, TRAVERSE, FLAGS
 
 DAY = 86400
 LIMIT = 8 << 30
@@ -273,7 +273,7 @@ def finish_copy(path, verify_lock):
     os.setxattr(source, MARK, marker(source, destination.name), os.XATTR_CREATE, follow_symlinks=False)
     os.removexattr(path, RESERVED, follow_symlinks=False)
     verify_lock()
-    source.rename(destination)
+    exclusive_move(source, destination)
     try:
         verify_lock()
         require(os.path.samestat(before, destination.lstat()) and size(path.parent, destination) <= budget)
@@ -281,5 +281,5 @@ def finish_copy(path, verify_lock):
         return destination
     except BaseException:
         if os.path.samestat(before, destination.lstat()) and not os.path.lexists(source):
-            destination.rename(source)
+            exclusive_move(destination, source)
         raise
