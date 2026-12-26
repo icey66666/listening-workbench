@@ -241,7 +241,7 @@ def stage_submission(cfg, rule, project, pr, head, trusted, previous, make_spec)
     from ops.retention import staging, finish_copy
 
     require(cfg["publish"]["projects"][project] == rule and rule["enabled"] is True)
-    with staging(cfg, rule["max_bytes"]) as path:
+    with staging(cfg, rule["max_bytes"]) as (path, verify_lock):
         data = freeze(
             inbox=rule["inbox"],
             owner_uid=rule["owner_uid"],
@@ -259,7 +259,7 @@ def stage_submission(cfg, rule, project, pr, head, trusted, previous, make_spec)
             spec, tree = make_spec(pages, data)
             require(spec["root"] == data["root"] and spec["version"] == data["version"])
             fingerprint = validate(trusted, pages, project, spec, data["count"])
-        destination = finish_copy(path)
+        destination = finish_copy(path, verify_lock)
         spec.update(root=str(destination), expected_fingerprint=fingerprint)
         return dict(
             tree=tree,
