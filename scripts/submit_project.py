@@ -239,7 +239,7 @@ def submit(project, pr, inbox, data, version, replace_version=None, service_user
         st = parent.lstat()
         require(
             stat.S_ISDIR(st.st_mode)
-            and st.st_uid in (0, os.getuid())
+            and st.st_uid in (0, os.getuid(), service)
             and (not st.st_mode & 0o022 or (st.st_uid == 0 and st.st_mode & stat.S_ISVTX)),
             "请检查父目录的归属及写权限。",
         )
