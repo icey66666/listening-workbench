@@ -102,6 +102,9 @@ class IntakeTests(unittest.TestCase):
             dict(count=True),
             dict(data="."),
             dict(version="../v"),
+            dict(replace_version="v1"),
+            dict(replace_version="../v"),
+            dict(replace_version=None),
             dict(n=10),
         ]:
             with self.subTest(change=change):

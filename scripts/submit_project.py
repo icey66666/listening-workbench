@@ -109,8 +109,12 @@ def publish(inbox, request):
             )
 
 
-def submit(project, pr, inbox, data, version):
+def submit(project, pr, inbox, data, version, replace_version=None):
     require(SLUG.fullmatch(project) and 0 < pr and identifier(version), "请核对项目名、PR 编号和版本。")
+    if replace_version is not None:
+        require(
+            identifier(replace_version) and replace_version != version, "请核对旧版本号，新旧版本不能相同。"
+        )
     head = checked_head(project)
     require(
         all(p.is_absolute() and p.resolve(strict=True) == p for p in (inbox, data))
@@ -159,6 +163,7 @@ def submit(project, pr, inbox, data, version):
             version=version,
             count=count,
             digest=digest.hexdigest(),
+            **({"replace_version": replace_version} if replace_version is not None else {}),
         ),
     )
     print(f"私有申请已登记，PR #{pr}，提交 {head}，共 {count} 题。请确认已推送此提交，更新提交后需重新登记。")
@@ -176,6 +181,9 @@ def main():
     parser.add_argument("--inbox", type=Path, help="已授权交付目录的绝对路径")
     parser.add_argument("--data", type=Path, help="包含 manifest.jsonl 的子目录的绝对路径")
     parser.add_argument("--version", required=True)
+    parser.add_argument(
+        "--replace-version", help="换版时填写当前线上版本号，表示已安排旧答卷导出并同意换版。首次上线省略。"
+    )
     try:
         args = parser.parse_args()
         if args.inbox is None and args.data is None:

@@ -185,6 +185,12 @@ def grant(state, cfg, settings, args, inbox):
     runtime = Path(settings["runtime"])
     need(publishing.SLUG.fullmatch(slug), "项目名无效")
     need(settings.get("publisher") is True and cfg.get("auto_merge") is True, "请先启用自助发布与自动合并")
+    snapshots = publishing.private(state / "bindings")
+    active = (state / "current").resolve(strict=True).name
+    need((snapshots / (active + ".json")).is_file(), "请核对当前绑定快照")
+    for snapshot in snapshots.iterdir():
+        if snapshot.suffix == ".json":
+            need(slug not in manual_bindings(snapshot), "项目名曾经使用，不能重新授权")
     need(
         not (state / "current/evaluations" / slug).exists()
         and slug not in load(runtime / "projects.json")

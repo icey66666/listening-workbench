@@ -68,7 +68,7 @@ class PublishingTests(unittest.TestCase):
             runtime / "credentials.json",
             dict(codes=[dict(id="dev", role="developer"), dict(id="rate", role="annotator")]),
         )
-        self.manual = {"manual": {"root": str(root / "legacy")}}
+        self.manual = {"manual": {"root": str(root / "legacy"), "codes": ["dev"]}}
         write(runtime / "projects.json", self.manual)
         self.snapshot(self.base, self.manual)
         with closing(sqlite3.connect(runtime / "workbench.sqlite3")) as db:
@@ -145,6 +145,7 @@ class PublishingTests(unittest.TestCase):
 
     def test_independent_publications_and_future_releases_keep_private_copies(self):
         self.merge(self.request())
+        self.snapshot(self.git("rev-parse", "HEAD"), self.compose())
         (self.inbox / "first/batch/a.wav").write_bytes(b"replaced")
         self.merge(self.request("second", 13))
         bindings = self.compose()
@@ -211,6 +212,26 @@ class PublishingTests(unittest.TestCase):
         write(self.state / "review.json", self.cfg)
         with self.assertRaises(ValueError):
             self.compose()
+
+    def test_live_revocation_applies_to_manual_and_private_projects(self):
+        self.merge(self.request())
+        mapping = self.compose()
+        mapping["manual"]["codes"] = ["dev", "rate"]
+        current = publishing.restricted(self.settings, mapping)
+        self.assertEqual(current["manual"]["codes"], ["dev"])
+        credentials = Path(self.settings["runtime"]) / "credentials.json"
+        write(credentials, dict(codes=[dict(id="dev", role="developer")]))
+        narrowed = publishing.restricted(self.settings, mapping)
+        self.assertEqual(narrowed["first"]["codes"], ["dev"])
+        self.assertIn("manual", narrowed)
+        with self.assertRaises(ValueError):
+            publishing.restricted(dict(self.settings, publisher=False), mapping)
+
+    def test_replacement_requires_explicit_previous_version(self):
+        record = self.request()
+        self.snapshot(record["base"], {"first": {"root": str(self.inbox), "version": "prior"}})
+        with self.assertRaises(ValueError):
+            publishing.prepare(self.cfg, record, self.fetch)
 
     def test_roles_are_pinned_and_rollback_cannot_widen_access(self):
         runtime = Path(self.settings["runtime"])
@@ -293,10 +314,11 @@ class PublishingTests(unittest.TestCase):
             head = self.git("rev-parse", "HEAD")
             self.git("update-ref", f"refs/pull/{pr}/head", head)
             with patch("builtins.print"):
-                submit_project.submit("first", pr, data.parent, data, version)
+                submit_project.submit("first", pr, data.parent, data, version, replace_version=f"v{n - 1}")
             record = dict(project="first", repo=REPO, uid="11", head=head, base=base, pr=pr)
             receipt = publishing.load(self.merge(record))
             expected = self.compose(sha1)
+            self.snapshot(self.git("rev-parse", "HEAD"), expected)
             self.assertEqual(expected["first"]["version"], version)
             with closing(sqlite3.connect(database)) as db:
                 db.execute(

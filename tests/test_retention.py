@@ -110,3 +110,38 @@ class RetentionTests(unittest.TestCase):
             self.assertTrue(pack.exists())
         r.prune(self.cfg)
         self.assertFalse(pack.exists())
+
+    def test_temporary_trees_count_until_cleaned_after_one_day(self):
+        fresh, stale = [self.vault / f"wbtemp-{i:032x}" for i in range(2)]
+        for folder, days in ((fresh, 0.5), (stale, 1.5)):
+            folder.mkdir(mode=0o700)
+            (folder / "pages/.git").mkdir(parents=True)
+            (folder / "pages/.git/HEAD").write_bytes(b"commit")
+            (folder / "data").mkdir()
+            self.age(folder, days)
+        r.reserve(self.cfg, r.LIMIT - 12)
+        with self.assertRaises(ValueError):
+            r.reserve(self.cfg, r.LIMIT - 11)
+        r.prune(self.cfg)
+        self.assertTrue(fresh.exists())
+        self.assertFalse(stale.exists())
+        r.reserve(self.cfg, r.LIMIT - 6)
+
+    def test_uncertain_temp_and_writable_ancestors_block_cleanup(self):
+        temp = self.pack(1).rename(self.vault / ("wbtemp-" + "f" * 32))
+        for unsafe in (self.base, temp):
+            unsafe.chmod(0o770)
+            with self.assertRaises(ValueError):
+                r.reserve(self.cfg, 1)
+            r.prune(self.cfg)
+            self.assertTrue(temp.exists())
+            unsafe.chmod(0o700)
+        link = temp / "pages"
+        for method in (link.symlink_to, link.hardlink_to):
+            method(temp / "audio/q.wav")
+            self.age(temp, 2)
+            with self.assertRaises(ValueError):
+                r.reserve(self.cfg, 1)
+            r.prune(self.cfg)
+            self.assertTrue(temp.exists())
+            link.unlink()

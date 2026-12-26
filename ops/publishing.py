@@ -2,7 +2,6 @@
 
 import contextlib
 import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -10,11 +9,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from contextlib import closing
 
 from ops import intake
-from ops.retention import prune, reserve
+from ops.retention import prune, reserve, directory as private
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 SHA = re.compile("[a-f0-9]{40}")
@@ -27,13 +25,6 @@ def check(value):
 
 def load(path):
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def private(path):
-    p = Path(path)
-    check(p.is_absolute() and p.resolve(strict=True) == p and p.is_dir())
-    check(p.stat().st_uid == os.getuid() and not p.stat().st_mode & 0o077)
-    return p
 
 
 def check_codes(runtime, rule):
@@ -55,36 +46,56 @@ def permissions(runtime, rule):
     return {key: rule[key] for key in ("codes", "roles", "listener_visible")}
 
 
+def configured(settings):
+    review = Path(settings["state"]) / "review.json"
+    enabled = review.exists() and "publish" in load(review)
+    check(settings.get("publisher", False) is enabled)
+    return enabled
+
+
 def restricted(settings, snapshot):
     """Intersect frozen scopes with current permissions, including after rollback."""
-    if not settings.get("publisher"):
+    if not configured(settings):
         return snapshot
     state = private(settings["state"])
     policy = load(state / "review.json")["publish"]
     vault = private(policy["vault"])
+    runtime = Path(settings["runtime"])
+    credentials = {c["id"]: c["role"] for c in load(runtime / "credentials.json")["codes"]}
+    manual = load(runtime / "projects.json")
     effective = {}
     for slug, spec in snapshot.items():
-        if slug not in policy["projects"] and Path(spec["root"]).parent != vault:
-            effective[slug] = spec
+        managed = Path(spec["root"]).parent == vault
+        if managed:
+            private(spec["root"])
+        rule = (policy["projects"] if managed else manual).get(slug)
+        if not rule:
             continue
-        check(private(spec["root"]).parent == vault)
-        rule = policy["projects"].get(slug)
-        if rule is None:
-            continue
-        scope = permissions(Path(settings["runtime"]), rule)
-        roles = {k: r for k, r in scope["roles"].items() if k in spec["codes"] and spec["roles"].get(k) == r}
-        if roles:
-            effective[slug] = {
+        ids = [
+            k
+            for k in spec["codes"]
+            if k in rule["codes"]
+            and k in credentials
+            and credentials[k]
+            == spec.get("roles", credentials).get(k)
+            == rule.get("roles", credentials).get(k)
+        ]
+        if ids:
+            active = {
                 **spec,
-                "roles": roles,
-                "codes": list(roles),
-                "listener_visible": spec["listener_visible"] and scope["listener_visible"],
+                "codes": ids,
+                "listener_visible": bool(spec.get("listener_visible") and rule.get("listener_visible")),
             }
+            if "listener_visible" not in spec:
+                active.pop("listener_visible")
+            if "roles" in spec:
+                active["roles"] = {k: credentials[k] for k in ids}
+            effective[slug] = active
     return effective
 
 
 def check_snapshot(settings, release):
-    if settings.get("publisher"):
+    if configured(settings):
         state = private(settings["state"])
         snapshot = load(state / "bindings" / (release.name + ".json"))
         check(snapshot == restricted(settings, snapshot))
@@ -101,6 +112,10 @@ def recheck(cfg, record):
     check(settings.get("publisher") is True and not (state / "paused").exists())
     check((state / "current").resolve(strict=True).name == record["base"])
     check(slug not in load(runtime / "projects.json"))
+    check(
+        proof["replace_version"]
+        == load(state / "bindings" / (record["base"] + ".json")).get(slug, {}).get("version")
+    )
     check(private(spec["root"]).parent == private(cfg["publish"]["vault"]))
     allowed = permissions(runtime, authorized(cfg, slug, record["uid"]))
     check(all(spec[key] == value for key, value in allowed.items()))
@@ -206,8 +221,9 @@ def prepare(cfg, record, git):
     check(not (state / "paused").exists())
     check(shutil.disk_usage(vault).free > rule["max_bytes"] + (2 << 30))
     reserve(cfg, rule["max_bytes"])
-    with tempfile.TemporaryDirectory(dir=vault) as temporary:
-        path = Path(temporary)
+    path = vault / ("wbtemp-" + secrets.token_hex(16))
+    path.mkdir(mode=0o700)
+    try:
         data = intake.freeze(
             inbox=rule["inbox"],
             owner_uid=rule["owner_uid"],
@@ -217,6 +233,8 @@ def prepare(cfg, record, git):
             destination=path / "data",
             max_bytes=rule["max_bytes"],
         )
+        previous = load(state / "bindings" / (record["base"] + ".json")).get(slug, {})
+        check(data.get("replace_version") == previous.get("version"))
         check_version(runtime, slug, data["version"])
         pages = path / "pages"
         pages.mkdir()
@@ -231,7 +249,16 @@ def prepare(cfg, record, git):
         destination = vault / ("wbpack-" + secrets.token_hex(16))
         (path / "data").rename(destination)
         spec["root"] = str(destination)
-        return dict(tree=tree, spec=spec, rule=rule, count=data["count"], fingerprint=fingerprint)
+        return dict(
+            tree=tree,
+            spec=spec,
+            rule=rule,
+            count=data["count"],
+            fingerprint=fingerprint,
+            replace_version=data.get("replace_version"),
+        )
+    finally:
+        shutil.rmtree(path)
 
 
 def receipt(cfg, slug, commit, git, read_pr):
@@ -285,7 +312,7 @@ def compose(settings, git, current, sha, release, read_pr):
     for slug, spec in previous.items():
         if Path(spec["root"]).parent == vault:
             check(slug in projects)
-            manual[slug] = {**spec, **permissions(runtime, projects[slug])}
+            manual[slug] = spec
     for slug in projects:
         check(SLUG.fullmatch(slug))
         directory = "evaluations/" + slug + "/"
@@ -309,4 +336,4 @@ def compose(settings, git, current, sha, release, read_pr):
             == evidence["fingerprint"]
         )
         manual[slug] = spec
-    return manual
+    return restricted(settings, manual)

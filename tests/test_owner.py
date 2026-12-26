@@ -25,7 +25,7 @@ class OwnerTest(unittest.TestCase):
         release.mkdir(parents=True)
         (self.state / "current").symlink_to(release)
         self.snapshot = self.state / "bindings" / (release.name + ".json")
-        self.snapshot.parent.mkdir()
+        self.snapshot.parent.mkdir(mode=0o700)
         self.manual = runtime / "projects.json"
         manual = {"manual": dict(root=str(root / "legacy"), codes=["a", "b"], version="v1")}
         write(self.snapshot, manual)
@@ -196,3 +196,18 @@ class OwnerTest(unittest.TestCase):
             user.return_value.pw_uid = os.getuid()
             with self.assertRaises(SystemExit):
                 self.manage("grant", **self.args)
+
+    def test_retired_name_or_uncertain_history_blocks_enrollment(self):
+        before = self.initialize()
+        history = self.snapshot.with_name("b" * 40 + ".json")
+        for entry in ({"voice-match": owner.load(self.manual)["manual"]}, {"bad": {}}, []):
+            write(history, entry)
+            with self.assertRaises(SystemExit):
+                self.manage("grant", **self.args)
+        history.write_text("{")
+        with self.assertRaises(ValueError):
+            self.manage("grant", **self.args)
+        self.snapshot.parent.rename(self.state / "missing")
+        with self.assertRaises(OSError):
+            self.manage("grant", **self.args)
+        self.assertEqual(owner.load(self.config), before)

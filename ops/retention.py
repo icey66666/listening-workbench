@@ -15,6 +15,7 @@ from ops.intake import unique
 DAY = 86400
 LIMIT = 8 << 30
 PACK = re.compile(r"wbpack-[a-f0-9]{32}")
+TEMP = re.compile(r"wbtemp-[a-f0-9]{32}")
 RECORD = re.compile(r"[1-9][0-9]*-[a-f0-9]{40}-[a-f0-9]{40}\.json")
 ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, OverflowError)
 
@@ -26,8 +27,15 @@ def require(valid):
 
 def directory(path):
     p = Path(path)
+    require(p.anchor == "/" and ".." not in p.parts)
+    # Trust each prefix before looking up its child. Root-owned sticky directories
+    # such as /tmp protect existing names owned by root or our own service account.
+    for ancestor in reversed(p.parents):
+        st = ancestor.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.getuid()))
+        require(not st.st_mode & 0o022 or (st.st_uid == 0 and st.st_mode & stat.S_ISVTX))
     st = p.lstat()
-    require(p.is_absolute() and p.resolve(strict=True) == p and stat.S_ISDIR(st.st_mode))
+    require(stat.S_ISDIR(st.st_mode))
     require(st.st_uid == os.getuid() and not st.st_mode & 0o077)
     return p
 
@@ -80,8 +88,10 @@ def inventory(cfg):
             deadline = max(started + DAY, modified) + DAY
         keep_until[root] = max(deadline, keep_until.get(root, 0))
     for root in vault.iterdir():
-        if PACK.fullmatch(root.name) and root not in final:
+        if (PACK.fullmatch(root.name) or TEMP.fullmatch(root.name)) and root not in final:
             directory(root)
+            if TEMP.fullmatch(root.name):
+                require(stat.S_IMODE(root.lstat().st_mode) == 0o700)
             yield root, max(keep_until.get(root, 0), root.stat().st_mtime + DAY)
 
 
@@ -95,7 +105,11 @@ def size(root, folder):
             total += size(root, path)
         else:
             require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
-            require(path == root / "manifest.jsonl" or path.name.lower().endswith(".wav"))
+            require(
+                TEMP.fullmatch(root.name)
+                or path == root / "manifest.jsonl"
+                or path.name.lower().endswith(".wav")
+            )
             total += st.st_size
     return total
 
@@ -122,7 +136,8 @@ def prune(cfg):
             now = time.time()
             due = [root for root, deadline in inventory(cfg) if now > deadline]
             for root in due:
-                require(stat.S_ISREG((root / "manifest.jsonl").lstat().st_mode))
+                if PACK.fullmatch(root.name):
+                    require(stat.S_ISREG((root / "manifest.jsonl").lstat().st_mode))
                 size(root, root)
             for root in due:
                 shutil.rmtree(root)

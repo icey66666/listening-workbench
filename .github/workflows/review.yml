@@ -30,6 +30,8 @@ on:
         type: string
 
 permissions: {}
+env:
+  WORKBENCH_PRIVATE_DATA: "true"
 concurrency:
   group: review-${{ inputs.pr }}
   cancel-in-progress: false

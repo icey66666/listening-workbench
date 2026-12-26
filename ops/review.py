@@ -227,9 +227,11 @@ def run_result(repo, url, name, event, base, head, sha, number):
     return identity[2] == base and run["status"] == "completed" and run["conclusion"] == "success"
 
 
-def verified(repo, pr, *, reviews=1, retry_data=False):
+def verified(repo, pr, *, reviews=1, retry_data=False, intake_only=False):
     """Recheck the two required signals independent of a PR-supplied workflow."""
     states = ("clean", "unstable") if retry_data else ("clean",)
+    if intake_only:
+        states = (*states, "blocked")
     if pr["mergeable"] is not True or pr["mergeable_state"] not in states:
         return False
     base, head = pr["base"]["sha"], pr["head"]["sha"]
@@ -245,9 +247,20 @@ def verified(repo, pr, *, reviews=1, retry_data=False):
     review = next((s for s in statuses if s["context"] == gate.STATUS), None)
     if not (
         review
-        and review["state"] == "success"
         and review["creator"]["login"] == "github-actions[bot]"
-        and review["description"] == f"{reviews} review(s) passed against {base[:12]}"
+        and (
+            (
+                review["state"] == "success"
+                and review["description"] == f"{reviews} review(s) passed against {base[:12]}"
+                and pr["mergeable_state"] != "blocked"
+            )
+            or (
+                intake_only
+                and reviews == 2
+                and review["state"] == "pending"
+                and review["description"] == gate.waiting(base)
+            )
+        )
         and run_result(
             repo, review["target_url"], "review", "workflow_dispatch", base, head, base, pr["number"]
         )
@@ -316,7 +329,7 @@ def ready(cfg, record, path):
         )
         return False
     record.pop("data_error", None)
-    data_status(repo, path, record, "success", "Verified and staged private data for this revision")
+    data_status(repo, path, record, "success", gate.data_result(record["pr"], record["base"]))
     return True
 
 
@@ -348,6 +361,17 @@ def expired(path, record):
 
 
 def try_merge(cfg, pr, path, record):
+    if not self_service(cfg, record.get("project")):
+        return merge_locked(cfg, pr, path, record)
+    with (cfg["state"].parent / "deploy.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        return merge_locked(cfg, pr, path, record)
+
+
+def merge_locked(cfg, pr, path, record):
     repo = cfg["repo"]
     number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     uid = str(pr["user"]["id"])
@@ -372,10 +396,35 @@ def try_merge(cfg, pr, path, record):
         # A pending/failed optional data status may itself make a PR unstable.
         # Allow that only to retry intake, never to authorize a merge.
         if not verified(
-            repo, fresh, reviews=reviews, retry_data=bool(record.get("data_attempt"))
+            repo, fresh, reviews=reviews, retry_data=bool(record.get("data_attempt")), intake_only=True
         ) or not ready(cfg, record, path):
             return
         fresh = current(repo, pr)
+        signal = next(
+            (s for s in api(repo, f"/commits/{head}/statuses?per_page=100") if s["context"] == gate.STATUS),
+            {},
+        )
+        if signal.get("state") == "pending" and signal.get("description") == gate.waiting(base):
+            # The required Actions check remains pending until the owner data
+            # status is visible. Reuse the same independent reports, no model retry.
+            if time.time() - record.get("redispatched", 0) >= 300:
+                inputs = dict(
+                    pr=str(number),
+                    base=base,
+                    head=head,
+                    mode="local",
+                    primary=json.dumps(record["reports"][0]),
+                    secondary=json.dumps(record["reports"][1]),
+                )
+                api(
+                    repo,
+                    "/actions/workflows/review.yml/dispatches",
+                    "POST",
+                    {"ref": "main", "inputs": inputs},
+                )
+                record["redispatched"] = time.time()
+                save(path, record)
+            return
     elif "publication" in record or (cfg.get("publish") and cfg["authors"][uid] != ["*"]):
         return
     if not verified(repo, fresh, reviews=reviews):

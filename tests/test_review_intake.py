@@ -132,7 +132,12 @@ class ReviewIntakeTests(unittest.TestCase):
         git("switch", "--quiet", "--detach", base)
         project, diff = review.gate.patch("12", base, head)
         self.assertEqual(project, "demo")
-        pr = dict(fixture.PR, base=dict(fixture.PR["base"], sha=base), head={"sha": head})
+        pr = dict(
+            fixture.PR,
+            user={"id": 123, "login": "colleague"},
+            base=dict(fixture.PR["base"], sha=base),
+            head={"sha": head},
+        )
         self.enterContext(patch.multiple(fixture, BASE=base, HEAD=head, PR=pr))
         self.current.unlink()
         (root / base).mkdir()
@@ -149,6 +154,7 @@ class ReviewIntakeTests(unittest.TestCase):
             patch.dict(
                 os.environ,
                 GITHUB_EVENT_NAME="workflow_dispatch",
+                WORKBENCH_PRIVATE_DATA="true",
                 GITHUB_EVENT_PATH=str(event),
                 GITHUB_REPOSITORY=fixture.REPO,
                 GITHUB_REPOSITORY_OWNER="owner",
@@ -161,7 +167,11 @@ class ReviewIntakeTests(unittest.TestCase):
         )
         statuses = []
 
+        signals = []
+
         def actions_api(path, data=None):
+            if "/statuses?" in path:
+                return signals
             if path == "/pulls/12":
                 return pr
             self.assertEqual(path, f"/statuses/{head}")
@@ -171,6 +181,11 @@ class ReviewIntakeTests(unittest.TestCase):
         def node_api(repo, path, method="GET", payload=None):
             if "/statuses?" in path:
                 return [statuses[-1]]
+            if method == "POST" and path.endswith("dispatches"):
+                self.assertEqual(payload["inputs"]["secondary"], dispatch["secondary"])
+                return None
+            if method == "POST":
+                signals.insert(0, dict(payload, creator={"login": "owner"}))
             return self.reply(repo, path, method, payload)
 
         self.enterContext(patch.object(review.gate, "api", side_effect=actions_api))
@@ -178,25 +193,31 @@ class ReviewIntakeTests(unittest.TestCase):
         # Keep the trusted local pair valid throughout. The remote result must
         # independently prevent intake, even when a single opinion was green.
         for secondary, state, accept in (
-            ("", "success", False),
+            ("", "error", False),
             (json.dumps(dict(passing, decision="changes", findings=["fix"])), "failure", False),
             (json.dumps(dict(passing, head=base)), "error", False),
-            (dispatch["secondary"], "success", True),
+            (dispatch["secondary"], "pending", True),
         ):
             with self.subTest(state=state, accept=accept):
                 event.write_text(json.dumps({"inputs": dict(dispatch, secondary=secondary)}))
-                with nullcontext() if state == "success" else self.assertRaises(ValueError):
+                with nullcontext() if accept else self.assertRaises(ValueError):
                     review.gate.actions("plan")
                 self.assertEqual(statuses[-1]["state"], state)
-                if state == "success":
-                    self.assertEqual(
-                        statuses[-1]["description"],
-                        f"{2 if accept else 1} review(s) passed against {base[:12]}",
-                    )
-                self.assertEqual(review.verified(fixture.REPO, pr, reviews=2), accept)
+                self.assertFalse(review.verified(fixture.REPO, pr, reviews=2))
                 review.try_merge(self.cfg, pr, self.local.state, self.record())
-                self.assertEqual(self.signals(), ["success", "PUT"] if accept else [])
+                self.assertEqual(self.signals(), ["success"] if accept else [])
                 self.assertEqual(self.prepare.call_count, int(accept))
+        review.gate.actions("plan")
+        self.assertEqual(statuses[-1]["state"], "success")
+        review.try_merge(self.cfg, pr, self.local.state, self.record())
+        self.assertEqual(self.signals(), ["success", "PUT"])
+
+    def test_switch_in_progress_prevents_automerge(self):
+        with (self.cfg["state"].parent / "deploy.lock").open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            review.run_once(self.cfg)
+        self.prepare.assert_not_called()
+        self.assertFalse(self.signals())
 
     def test_missing_negative_stale_or_expired_reviews_never_reach_intake(self):
         record = self.record()

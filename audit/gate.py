@@ -183,7 +183,15 @@ def mode_for(event_name, event, actor, owner, enabled):
     return mode
 
 
-def publish(number, base, head, rounds, texts):
+def data_result(number, base):
+    return f"Verified data for PR-{number} against {base}"
+
+
+def waiting(base):
+    return f"2 reviews passed, waiting for private data against {base[:12]}"
+
+
+def publish(number, base, head, rounds, texts, private=False):
     """Only explicitly successful, matching reports can produce a green status."""
     need(rounds in (1, 2), "Invalid review count")
     try:
@@ -200,6 +208,17 @@ def publish(number, base, head, rounds, texts):
         status(head, "error", "Review missing, invalid or stale")
         raise
     check_pr(api(f"/pulls/{number}"), os.environ["GITHUB_REPOSITORY"], base, head)
+    if approved and private:
+        rows = api(f"/commits/{head}/statuses?per_page=100")
+        data = next((s for s in rows if s["context"] == "workbench-data"), None)
+        if not (
+            data
+            and data["creator"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
+            and data["state"] == "success"
+            and data["description"] == data_result(number, base)
+        ):
+            status(head, "pending", waiting(base))
+            return
     status(
         head,
         "success" if approved else "failure",
@@ -221,7 +240,10 @@ def actions(command):
     number, base, head = args["pr"], args["base"], args["head"]
     validate_refs(number, base, head)
     need(env["GITHUB_SHA"] == base, "Review policy must match current base")
-    check_pr(api(f"/pulls/{number}"), repo, base, head)
+    pr = api(f"/pulls/{number}")
+    check_pr(pr, repo, base, head)
+    external = env.get("WORKBENCH_PRIVATE_DATA") == "true" and pr["user"]["login"] != owner
+    need(not external or mode == "local", "External studies require node-side review")
     if command == "finish":
         rounds = int(env["ROUNDS"])
         need(mode == "codex", "Not a hosted review")
@@ -232,12 +254,12 @@ def actions(command):
         return
     status(head, "pending", "Validating the exact base and head revisions")
     project, _ = patch(number, base, head)
-    rounds = 1 if project else 2
+    rounds = 1 if project and not external else 2
     if mode == "local":
         texts = [args["primary"]]
         if args.get("secondary"):
             texts.append(args["secondary"])
-        publish(number, base, head, rounds, texts)
+        publish(number, base, head, rounds, texts, private=bool(external and project))
         return
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"pr={number}\nbase={base}\nhead={head}\nrounds={rounds}\n")

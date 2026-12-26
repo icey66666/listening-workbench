@@ -59,7 +59,7 @@ class SubmitProjectTests(unittest.TestCase):
         )
         self.manifest.chmod(0o640)
 
-    def invoke(self, *, ok=False, inbox=None, data=None, version="v1"):
+    def invoke(self, *, ok=False, inbox=None, data=None, version="v1", previous=None):
         args = [
             "submit_project",
             "--pr",
@@ -73,6 +73,8 @@ class SubmitProjectTests(unittest.TestCase):
             "--version",
             version,
         ]
+        if previous is not None:
+            args.extend(["--replace-version", previous])
         captured = io.StringIO()
         with patch.object(sys, "argv", args), redirect_stdout(captured), redirect_stderr(captured):
             if ok:
@@ -123,6 +125,22 @@ class SubmitProjectTests(unittest.TestCase):
         )
         self.assertEqual(result["count"], 2)
         self.assertEqual(result["digest"], json.loads(self.target.read_bytes())["digest"])
+
+    def test_explicit_replacement(self):
+        for invalid in ("v2", "tie", "../invalid"):
+            self.invoke(version="v2", previous=invalid)
+        self.assertFalse(self.target.exists())
+        self.invoke(ok=True, version="v2", previous="v1")
+        result = freeze(
+            inbox=self.inbox,
+            owner_uid=os.getuid(),
+            project="demo",
+            pr=12,
+            head=self.head,
+            destination=self.inbox.parent / "frozen",
+            max_bytes=1 << 20,
+        )
+        self.assertEqual((result["version"], result["replace_version"]), ("v2", "v1"))
 
     def test_dirty_or_untracked_page(self):
         original = self.task.read_bytes()

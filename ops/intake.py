@@ -88,12 +88,16 @@ def request(fd, uid, project, pr, head):
     obj = json.loads(data.decode(), object_pairs_hook=unique)
     require(
         isinstance(obj, dict)
-        and obj.keys() == {"project", "pr", "head", "data", "version", "count", "digest"}
+        and obj.keys() - {"replace_version"}
+        == {"project", "pr", "head", "data", "version", "count", "digest"}
     )
     require(type(obj["pr"]) is int and (obj["project"], obj["pr"], obj["head"]) == (project, pr, head))
     require(type(obj["count"]) is int and 1 <= obj["count"] <= 10000)
-    require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", obj["version"]))
-    require(obj["version"] not in {"prototype", "constructor", "tie"})
+    for key in ("version", "replace_version"):
+        if key in obj:
+            require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", obj[key]))
+            require(obj[key] not in {"prototype", "constructor", "tie"})
+    require(obj.get("replace_version") != obj["version"])
     require(re.fullmatch("[a-f0-9]{64}", obj["digest"]))
     return obj
 
@@ -152,7 +156,10 @@ def freeze(*, inbox, owner_uid, project, pr, head, destination, max_bytes):
                     stage.mkdir(mode=0o700)
                     copy_set(fd, owner_uid, stage, obj, max_bytes)
                     stage.rename(target)
-        return dict(root=str(target), version=obj["version"], count=obj["count"], digest=obj["digest"])
+        return dict(
+            root=str(target),
+            **{k: v for k, v in obj.items() if k in ("version", "replace_version", "count", "digest")},
+        )
     except IntakeError:
         raise
     except (KeyError, OSError, ValueError, TypeError, OverflowError, RecursionError):
