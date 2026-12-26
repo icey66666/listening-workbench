@@ -17,12 +17,18 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 
 OPS = Path(__file__).resolve().parent
+if not __package__:
+    sys.path.insert(0, str(OPS.parent))
+
+from ops import publishing
+
 SHA = re.compile(r"[a-f0-9]{40}")
 ASSET = re.compile(r"evaluations/[a-z0-9][a-z0-9_-]{0,79}/(task\.json|page\.html|style\.css|page\.js)")
 DOC = re.compile(r"(?:docs/[a-zA-Z0-9_-]+|README|CONTRIBUTING)\.md")
@@ -126,7 +132,18 @@ def release_for(cfg, approval):
     if sha != current:
         active = Path(cfg["runtime"]) / "projects.json"
         temp = frozen.with_suffix(".tmp")
-        temp.write_bytes(active.read_bytes() if active.exists() else b"{}")
+        private_review = state / "review.json"
+        has_grants = private_review.exists() and "publish" in publishing.load(private_review)
+        require(cfg.get("publisher", False) is has_grants, "Inconsistent publication configuration")
+        if has_grants:
+
+            def read_pr(number):
+                return json.loads(run("gh", "api", f"repos/{repo}/pulls/{number}"))
+
+            mapping = publishing.compose(cfg, git, current, sha, target, read_pr)
+            temp.write_text(json.dumps(mapping, ensure_ascii=False) + "\n", encoding="utf-8")
+        else:
+            temp.write_bytes(active.read_bytes() if active.exists() else b"{}")
         temp.replace(frozen)
     return target
 
@@ -319,6 +336,8 @@ def main():
     state = Path(cfg["state"])
     with (state / "deploy.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cfg = json.loads(config.read_text())
+        require(Path(cfg["state"]) == state, "Deployment configuration changed")
         if args.rollback:
             (state / "paused").touch()
             release = (state / "previous").resolve(strict=True)

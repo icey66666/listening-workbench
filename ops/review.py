@@ -21,6 +21,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from audit import gate  # noqa: E402
+from ops import publishing, intake
 
 
 def configuration(path):
@@ -219,9 +220,10 @@ def run_result(repo, url, name, event, base, head, sha, number):
     return identity[2] == base and run["status"] == "completed" and run["conclusion"] == "success"
 
 
-def verified(repo, pr):
+def verified(repo, pr, *, retry_data=False):
     """Recheck the two required signals independent of a PR-supplied workflow."""
-    if pr["mergeable"] is not True or pr["mergeable_state"] != "clean":
+    states = ("clean", "unstable") if retry_data else ("clean",)
+    if pr["mergeable"] is not True or pr["mergeable_state"] not in states:
         return False
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     protection = api(repo, "/branches/main/protection")
@@ -265,6 +267,48 @@ def verified(repo, pr):
     return matched
 
 
+def data_status(repo, path, record, state, message):
+    if record.get("data_status") != message:
+        # If the response is lost, a pending status must still be retryable.
+        record["data_attempt"] = True
+        save(path, record)
+        api(
+            repo,
+            f"/statuses/{record['head']}",
+            "POST",
+            {
+                "context": "workbench-data",
+                "state": state,
+                "description": message,
+            },
+        )
+        record["data_status"] = message
+        save(path, record)
+
+
+def ready(cfg, record, path):
+    repo = cfg["repo"]
+    try:
+        rule = publishing.authorized(cfg, record["project"], record["uid"])
+        if "publication" not in record:
+            record["publication"] = publishing.prepare(cfg, record, gate.git)
+            save(path, record)
+        publishing.check(record["publication"]["rule"] == rule)
+    except intake.MissingRequest:
+        data_status(repo, path, record, "pending", "Waiting for the private application for this PR and HEAD")
+        return False
+    except Exception as exc:
+        record["data_error"] = type(exc).__name__
+        save(path, record)
+        data_status(
+            repo, path, record, "failure", "Check private application, permissions, version and audio"
+        )
+        return False
+    record.pop("data_error", None)
+    data_status(repo, path, record, "success", "Verified and staged private data for this revision")
+    return True
+
+
 def try_merge(cfg, pr, path, record):
     repo = cfg["repo"]
     number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
@@ -284,13 +328,27 @@ def try_merge(cfg, pr, path, record):
         record["stage"] = "expired"
         save(path, record)
         return
-    if not verified(repo, current(repo, pr)):
+    fresh = current(repo, pr)
+    project = record["project"]
+    managed = project in cfg.get("publish", {}).get("projects", {})
+    if managed:
+        # A pending/failed optional data status may itself make a PR unstable.
+        # Allow that only to retry intake, never to authorize a merge.
+        if not verified(repo, fresh, retry_data=bool(record.get("data_attempt"))) or not ready(
+            cfg, record, path
+        ):
+            return
+        fresh = current(repo, pr)
+    elif "publication" in record or (cfg.get("publish") and cfg["authors"][uid] != ["*"]):
+        return
+    if not verified(repo, fresh):
         return
     current(repo, pr)
     # Require a protected, up-to-date base. GitHub also checks head at merge time.
     record["stage"] = "merge-requested"
     save(path, record)
     result = api(repo, f"/pulls/{number}/merge", "PUT", {"sha": head, "merge_method": "squash"})
+    record["merge_sha"] = result.get("sha")
     record["stage"] = "merged" if result.get("merged") is True else "merge-refused"
     save(path, record)
 
@@ -331,7 +389,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        run_once(cfg)
+        run_once(configuration(args.config))
 
 
 if __name__ == "__main__":

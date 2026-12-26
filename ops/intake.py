@@ -1,0 +1,159 @@
+"""Freeze one private application into a trusted operator-owned parent directory.
+
+No project code is imported. The caller must use the trusted project loader to
+validate question semantics and media on the frozen copy before activation.
+"""
+
+from contextlib import contextmanager
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+LIMIT = 64 << 20
+FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+# Linux can traverse an ancestor without asking to list its contents.
+TRAVERSE = getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW | os.O_DIRECTORY
+
+
+class IntakeError(ValueError):
+    """Only constant diagnostics are safe to surface outside the drop directory."""
+
+
+class MissingRequest(IntakeError):
+    """An application has not yet been submitted for this exact revision."""
+
+
+def require(condition):
+    if not condition:
+        raise IntakeError("Invalid or unsafe private application")
+
+
+def parts(relative):
+    require(isinstance(relative, str) and "\\" not in relative and "\x00" not in relative)
+    relative.encode("utf-8")  # Reject escaped surrogate spellings of a filename.
+    items = relative.split("/")
+    require(len(items) <= 16 and all(i not in ("", ".", "..") for i in items))
+    return items
+
+
+def owner(info, uid):
+    # Group bits include the POSIX ACL mask. Permit a named service reader.
+    require(info.st_uid == uid and not info.st_mode & 0o027)
+
+
+@contextmanager
+def directory(parent, names, uid):
+    fd = os.dup(parent) if parent is not None else os.open("/", TRAVERSE)
+    try:
+        for i, name in enumerate(names):
+            ancestor = parent is None and i < len(names) - 1
+            child = os.open(name, TRAVERSE if ancestor else FLAGS | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if not ancestor:
+                owner(os.fstat(fd), uid)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read(parent, name, uid, limit):
+    with os.fdopen(os.open(name, FLAGS, dir_fd=parent), "rb") as source:
+        info = os.fstat(source.fileno())
+        owner(info, uid)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit)
+        data = source.read(info.st_size + 1)
+        require(len(data) == info.st_size)
+        return data
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs))
+    return obj
+
+
+def request(fd, uid, project, pr, head):
+    require(type(pr) is int and pr > 0 and re.fullmatch("[a-f0-9]{40}", head))
+    require(re.fullmatch("[a-z0-9][a-z0-9_-]{0,79}", project))
+    try:
+        data = read(fd, f"PR-{pr}-{head}.json", uid, 8192)
+    except FileNotFoundError:
+        raise MissingRequest("Private application pending") from None
+    obj = json.loads(data.decode(), object_pairs_hook=unique)
+    require(
+        isinstance(obj, dict)
+        and obj.keys() == {"project", "pr", "head", "data", "version", "count", "digest"}
+    )
+    require(type(obj["pr"]) is int and (obj["project"], obj["pr"], obj["head"]) == (project, pr, head))
+    require(type(obj["count"]) is int and 1 <= obj["count"] <= 10000)
+    require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", obj["version"]))
+    require(obj["version"] not in {"prototype", "constructor", "tie"})
+    require(re.fullmatch("[a-f0-9]{64}", obj["digest"]))
+    return obj
+
+
+def copy_set(fd, uid, target, obj, budget):
+    data = read(fd, "manifest.jsonl", uid, min(LIMIT, budget))
+    (target / "manifest.jsonl").write_bytes(data)
+    digest = hashlib.sha256(data)
+    available = budget - len(data)
+    count = references = playback_bytes = 0
+    seen = {}
+    for line in io.BytesIO(data):
+        if not line.strip():
+            continue
+        count += 1
+        require(count <= obj["count"] and len(line) <= 1 << 20)
+        item = json.loads(line.decode(), object_pairs_hook=unique)
+        tracks = item["tracks"]
+        require(isinstance(tracks, list) and 1 <= len(tracks) <= 64)
+        references += len(tracks)
+        require(references <= 20000)
+        for track in tracks:
+            path = track["path"]
+            if path not in seen:
+                *folders, filename = parts(path)
+                require(filename.lower().endswith(".wav"))
+                with directory(fd, folders, uid) as parent:
+                    wav = read(parent, filename, uid, min(LIMIT, available))
+                require(wav[:4] == b"RIFF" and wav[8:12] == b"WAVE")
+                output = target / path
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with output.open("xb") as stream:
+                    stream.write(wav)
+                available -= len(wav)
+                seen[path] = hashlib.sha256(wav).hexdigest(), len(wav)
+            checksum, size = seen[path]
+            digest.update(checksum.encode("ascii"))
+            playback_bytes += size
+            require(playback_bytes <= 4 * budget)
+    require(count == obj["count"] and digest.hexdigest() == obj["digest"])
+
+
+def freeze(*, inbox, owner_uid, project, pr, head, destination, max_bytes):
+    """Copy only referenced WAV files. No writable link to the sender survives."""
+    try:
+        require(type(owner_uid) is int and owner_uid >= 0 and type(max_bytes) is int and max_bytes > 0)
+        target = Path(destination)
+        require(target.is_absolute() and not os.path.lexists(target))
+        root = os.fspath(inbox)
+        require(root.startswith("/"))
+        with directory(None, parts(root[1:]), owner_uid) as base:
+            obj = request(base, owner_uid, project, pr, head)
+            with directory(base, parts(obj["data"]), owner_uid) as fd:
+                with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+                    stage = Path(temporary) / "data"
+                    stage.mkdir(mode=0o700)
+                    copy_set(fd, owner_uid, stage, obj, max_bytes)
+                    stage.rename(target)
+        return dict(root=str(target), version=obj["version"], count=obj["count"], digest=obj["digest"])
+    except IntakeError:
+        raise
+    except (KeyError, OSError, ValueError, TypeError, OverflowError, RecursionError):
+        raise IntakeError("Unreadable or malformed private application") from None
