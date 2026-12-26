@@ -1,0 +1,6 @@
+{
+  "title": "上海话 · 方言语音盲评",
+  "description": "先听参考原声，再给单条语音打分或比较两段语音。请使用耳机，可分次完成。",
+  "renderer": "dialect",
+  "shuffle": false
+}

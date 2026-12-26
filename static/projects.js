@@ -16,6 +16,7 @@ window.createProjects = function ({
   table,
 }) {
   const $ = (id) => document.getElementById('project-' + id);
+  const study = window.createDialectStudy({ el, button, dev, writable });
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const path = (project) => '/api/projects/' + encodeURIComponent(project.id);
   const itemPath = (row) => path(row.project) + '/items/' + row.view.number;
@@ -162,6 +163,7 @@ window.createProjects = function ({
   }
 
   function release() {
+    study.clear();
     if (!current) return;
     const old = current;
     current = null;
@@ -201,14 +203,58 @@ window.createProjects = function ({
     if ($('stats-dialog').open) $('stats-dialog').close();
   }
 
+  function dialectList() {
+    const choices = entries.filter((p) => p.renderer === 'dialect');
+    if (!choices.length) throw new Error('当前访问码未开放方言听评。');
+    release();
+    history.replaceState(null, '', '#study=dialect');
+    study.choose(choices, (p) => transition(() => open(p.id)));
+  }
+
   async function open(slug) {
     const project = entries.find((p) => p.id === slug);
     if (!project) throw new Error('当前任务不可访问，请检查链接和访问码。');
+    if (project.renderer === 'dialect' && !dev() && writable()) {
+      const serial = ++loadSerial;
+      const url = path(project) + '/enrollment';
+      const profile = await api(url);
+      if (serial !== loadSerial || state.sessionInvalid) return;
+      if (profile.version !== project.version) throw new Error('任务版本已更新，请返回大厅后重试。');
+      if (!profile.headphones_confirmed) {
+        release();
+        history.replaceState(null, '', link(project));
+        study.enroll(
+          project,
+          async (level) => {
+            if (serial !== loadSerial || state.sessionInvalid || state.busy) return;
+            state.busy = true;
+            $('welcome').inert = true;
+            try {
+              await api(url, {
+                method: 'PUT',
+                retries: 1,
+                body: JSON.stringify({
+                  version: project.version,
+                  native_proficiency: level,
+                  headphones_confirmed: true,
+                }),
+              });
+              if (serial === loadSerial && !state.sessionInvalid)
+                await load(project, project.resume || 1, false, serial);
+            } finally {
+              $('welcome').inert = false;
+              state.busy = false;
+            }
+          },
+          dialectList
+        );
+        return;
+      }
+    }
     await load(project, project.resume || 1);
   }
 
-  async function load(project, number, discardLocal = false) {
-    const serial = ++loadSerial;
+  async function load(project, number, discardLocal = false, serial = ++loadSerial) {
     const view = await api(path(project) + '/items/' + number);
     if (serial !== loadSerial || state.sessionInvalid) return;
     if (view.version !== project.version) throw new Error('任务版本已更新，请返回大厅后重试。');
@@ -250,6 +296,17 @@ window.createProjects = function ({
     $('error').hidden = true;
     status('');
     notice('');
+    if (view.renderer === 'dialect') {
+      row.clock = study.clock(row, () => {
+        if (canEdit(row)) changed(row);
+      });
+      study.question(row, (number) => {
+        if (!live(row) || number === row.view.number) return;
+        guarded(async () => {
+          if (await flush(row)) await load(row.project, number);
+        });
+      });
+    }
     if (discardLocal) persist(row);
     else restore(row);
     renderPlayers(row);
@@ -285,6 +342,7 @@ window.createProjects = function ({
       header.append(el('strong', track.label), badge);
       box.append(header, player, retry);
       $('tracks').append(box);
+      if (row.clock) study.transport(row, track, player, box, () => play(row, track.id));
       let busy = false,
         objectURL;
       function update() {
@@ -337,14 +395,25 @@ window.createProjects = function ({
         }
       }
       player.addEventListener('error', unavailable);
+      if (row.clock)
+        player.addEventListener('pause', () => {
+          if (canEdit(row) && row.dirty && !player.ended) schedule(row, 50);
+        });
       player.addEventListener('play', () => {
-        if (!live(row) || player.paused || state.busy) return player.pause();
+        if (!live(row) || player.paused || state.busy || track.blocked || (row.clock && document.hidden))
+          return player.pause();
         pause(player);
         box.classList.add('playing');
       });
       player.addEventListener('pause', () => box.classList.remove('playing'));
       player.addEventListener('ended', () => {
-        if (!live(row) || row.heard.has(track.id) || state.busy) return;
+        if (
+          !live(row) ||
+          row.heard.has(track.id) ||
+          state.busy ||
+          (row.clock && (document.hidden || row.conflict))
+        )
+          return;
         if (!listened(player)) {
           badge.textContent = '有跳过的片段，请完整重听';
           return;
@@ -366,6 +435,7 @@ window.createProjects = function ({
 
   function play(row, id) {
     if (!live(row) || state.busy) return;
+    if (row.tracks.find((t) => t.id === id)?.blocked) return;
     const player = row.players.get(id);
     if (!player?.src) return error('音频尚未就绪，请等待缓冲或重新加载。');
     pause(player);
@@ -388,6 +458,10 @@ window.createProjects = function ({
 
   function snapshot(row, confirm = false) {
     return {
+      ...row.clock?.snapshot(),
+      ...(row.clock && row.tracks.length === 3
+        ? { candidate_ids: row.tracks.slice(1).map((t) => t.id) }
+        : {}),
       version: row.view.version,
       revision: row.view.revision,
       heard: [...row.heard],
@@ -426,6 +500,7 @@ window.createProjects = function ({
       conflict(row, row.view, saved);
       return;
     }
+    row.clock?.restore(saved);
     row.draft = saved.values;
     row.heard = new Set([...row.view.heard, ...saved.heard]);
     changed(row);
@@ -448,12 +523,20 @@ window.createProjects = function ({
     );
     const useServer = button('采用服务器记录', () => discard(row));
     alert.replaceChildren('其他窗口已保存新内容。请核对记录后选择需要保留的版本。', compare, useServer);
-    if (remote.version === saved.version && !remote.done && remote.step_index === saved.step) {
+    const compatible =
+      !row.clock ||
+      (Object.keys(saved.values).length &&
+        remote.listen_ms === saved.listen_ms &&
+        remote.elapsed_ms === saved.elapsed_ms &&
+        same(remote.heard, saved.heard));
+    if (!compatible) alert.prepend('两个窗口的记录无法合并。请先记下本次选择，再恢复服务器记录。');
+    if (compatible && remote.version === saved.version && !remote.done && remote.step_index === saved.step) {
       alert.append(
         button('用本次编辑覆盖草稿', () => {
           if (!live(row) || state.busy) return;
           row.conflict = false;
           alert.hidden = true;
+          row.clock?.restore(saved);
           row.view = remote;
           row.draft = saved.values;
           row.heard = new Set([...remote.heard, ...saved.heard]);
@@ -512,6 +595,8 @@ window.createProjects = function ({
           remote.version === action.version &&
           remote.revision === action.revision + 1 &&
           remote.step_index === row.view.step_index + Number(confirm) &&
+          (!row.clock ||
+            (remote.listen_ms === action.listen_ms && remote.elapsed_ms === action.elapsed_ms)) &&
           same(content, confirm ? remote.locked : remote.draft) &&
           same([...remote.heard].sort(), [...action.heard].sort());
         if (!accepted) {
@@ -855,6 +940,12 @@ window.createProjects = function ({
     const { view } = row;
     const missing = required(row).filter((t) => !row.heard.has(t.id));
     const allowed = !row.conflict && editable(row) && !missing.length;
+    if (row.clock) {
+      for (const track of row.tracks) {
+        track.blocked = editable(row) && track.role !== 'reference' && !row.heard.has(row.tracks[0].id);
+        track.refresh?.();
+      }
+    }
     $('heard').textContent = '已听 ' + row.heard.size + ' / ' + row.tracks.length;
     $('gate').textContent = !writable()
       ? '当前为试听模式，可自由播放和切换题目。'
@@ -899,6 +990,11 @@ window.createProjects = function ({
       row.tracks.length > 1
         ? '可随时重听。播放一段时其他音轨会自动暂停。'
         : '可重复播放。按空格键播放或暂停。';
+    if (row.clock)
+      $('help').textContent =
+        '请先听参考原声，再听' +
+        (row.tracks.length === 2 ? '待评语音' : '语音 A 和 B') +
+        '。可重听，空格键播放或暂停。';
     $('prompt').textContent = !writable()
       ? '试听导航'
       : view.done
@@ -918,7 +1014,10 @@ window.createProjects = function ({
           : '提交，下一题 →';
     const locked = $('locked');
     locked.replaceChildren();
-    if (writable() && Object.keys(view.locked).length) {
+    if (row.clock && writable() && view.done) {
+      window.renderDialectFields({ box: locked, view, draft: view.locked, readOnly: true });
+      if (project.reviewed === view.count) study.completed();
+    } else if (writable() && Object.keys(view.locked).length) {
       const box = el('details', null, 'methodology');
       box.open = view.done;
       box.append(el('summary', '已确认的答案'));
@@ -932,7 +1031,20 @@ window.createProjects = function ({
     row.custom = null;
     $('fields').replaceChildren();
     if (writing) {
-      if (view.renderer === 'custom') mount(row);
+      if (row.clock) {
+        window.renderDialectFields({
+          box: $('fields'),
+          view,
+          draft: row.draft,
+          readOnly: false,
+          onChange(values) {
+            if (!canEdit(row) || !ready(row)) return;
+            row.clock.start();
+            row.draft = values;
+            changed(row);
+          },
+        });
+      } else if (view.renderer === 'custom') mount(row);
       else view.step.fields.forEach((f, i) => $('fields').append(renderField(row, f, i)));
     }
     sync(row);
@@ -953,7 +1065,7 @@ window.createProjects = function ({
             valid = value && Object.keys(value).length === count;
             break;
           case 'multiple_choice':
-            valid = value?.length >= (field.min ?? 1);
+            valid = value?.length >= (field.min ?? (field.optional ? 0 : 1));
             break;
           case 'text':
             valid = field.optional || (typeof value === 'string' && !!value.trim());
@@ -1047,5 +1159,5 @@ window.createProjects = function ({
       event.returnValue = '';
     }
   });
-  return { refresh, available, cards, open, close, invalidate, beforeLeave, pause };
+  return { refresh, available, cards, dialectList, open, close, invalidate, beforeLeave, pause };
 };

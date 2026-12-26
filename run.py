@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import wave
 
 from core.contract import validate_task
+from core.dialect import SINGLE, TURING, PAIRED
 import emotion_review
 
 HERE = Path(__file__).resolve().parent
@@ -141,8 +142,8 @@ def setup_demo(root, *, only=None, data=None):
         else:
             source = root / slug
             source.mkdir()
-            roles = {r for s in task["steps"] for r in s["listen"]}
-            kinds = {f["kind"] for s in task["steps"] for f in s["fields"]}
+            roles = {r for s in task.get("steps", []) for r in s["listen"]}
+            kinds = {f["kind"] for s in task.get("steps", []) for f in s["fields"]}
             if kinds & {"pick", "rank", "each_scale"}:
                 roles.add("candidate")
             layout = [r for r in ("target", "reference") if r in roles]
@@ -161,6 +162,26 @@ def setup_demo(root, *, only=None, data=None):
                 )
                 for i in range(3)
             ]
+            if task.get("renderer") == "dialect":
+                rows = []
+                for i, template in enumerate((SINGLE, TURING, PAIRED)):
+                    roles = [("ref", "reference")]
+                    roles += (
+                        [("eval", "target")]
+                        if template == SINGLE
+                        else [("A", "candidate"), ("B", "candidate")]
+                    )
+                    rows.append(
+                        dict(
+                            id=f"demo-{i}",
+                            question_template=template,
+                            target_text="这是一句示例文本。演示音是合成提示音，仅供测试界面。",
+                            tracks=[
+                                dict(id=key, role=role, path=f"signal-{i + j}.wav")
+                                for j, (key, role) in enumerate(roles)
+                            ],
+                        )
+                    )
             lines(source / "manifest.jsonl", rows)
         projects[slug] = dict(root=str(source), version="demo-v1", codes=list(ROLES), listener_visible=True)
     if only and only not in projects:

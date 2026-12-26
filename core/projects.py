@@ -14,6 +14,7 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file, session
 
+from . import dialect
 from .contract import (
     ROLES,
     advance,
@@ -30,6 +31,12 @@ CREATE TABLE IF NOT EXISTS project_versions (
     project TEXT NOT NULL, version TEXT NOT NULL, fingerprint TEXT NOT NULL,
     seed BLOB NOT NULL, created_at TEXT NOT NULL,
     PRIMARY KEY(project,version)
+);
+CREATE TABLE IF NOT EXISTS dialect_enrollment (
+    project TEXT NOT NULL, version TEXT NOT NULL, actor TEXT NOT NULL,
+    native_proficiency TEXT NOT NULL, enrolled_at TEXT NOT NULL,
+    PRIMARY KEY(project,version,actor),
+    FOREIGN KEY(project,version) REFERENCES project_versions(project,version)
 );
 CREATE TABLE IF NOT EXISTS project_answers (
     project TEXT NOT NULL, version TEXT NOT NULL, actor TEXT NOT NULL,
@@ -92,8 +99,10 @@ def pcm(data):
 
 
 def read_item(root, obj, task):
+    study = task.get("renderer") == "dialect"
+    permitted = {"id", "tracks", "target_text", "question_template"} if study else {"id", "tracks", "steps"}
     check(
-        isinstance(obj, dict) and identifier(obj.get("id")) and obj.keys() <= {"id", "tracks", "steps"},
+        isinstance(obj, dict) and identifier(obj.get("id")) and obj.keys() <= permitted,
         "题目编号或属性无效",
     )
     tracks = obj.get("tracks")
@@ -113,8 +122,14 @@ def read_item(root, obj, task):
         data = read_beneath(root, track["path"], MAX_AUDIO_BYTES)
         params, _ = pcm(data)
         track.update(sha=hashlib.sha256(data).hexdigest(), duration=params.nframes / params.framerate)
+    if study:
+        dialect.prepare(obj)
     validate_steps(obj.get("steps", task["steps"]), tracks)
     return obj
+
+
+def proof(digest, manifest, hashes):
+    return hashlib.sha256(digest.encode() + manifest + "".join(hashes).encode()).hexdigest()
 
 
 def load_project(code, slug, binding):
@@ -136,6 +151,10 @@ def load_project(code, slug, binding):
     root = Path(binding["root"]).resolve(strict=True)
     task = json.loads(read_beneath(code, f"evaluations/{slug}/task.json", 512 * 1024))
     validate_task(task)
+    study = task.get("renderer") == "dialect"
+    check(study == (slug in dialect.PROJECTS), "方言评测项目名与渲染方式不匹配")
+    if study:
+        task["steps"] = dialect.steps_for(dialect.SINGLE)
     components = read_components(code / "evaluations" / slug) if task.get("renderer") == "custom" else None
     items, ids = [], set()
     manifest = read_beneath(root, "manifest.jsonl", 64 * 1024 * 1024)
@@ -149,8 +168,34 @@ def load_project(code, slug, binding):
             ids.add(obj["id"])
             items.append(obj)
     check(items, f"{slug} 没有可用题目")
-    fingerprint = hashlib.sha256(encode([task, items, components]).encode()).hexdigest()
+    identity = {}
+    if study:
+        demo = len(items) == 3 and binding["version"] == "demo-v1" and "WORKBENCH_RELEASE" not in os.environ
+        dialect.validate_sequence(slug, items, demo=demo)
+        if not demo:
+            release = json.loads(read_beneath(root, "release.json", 4096))
+            check(
+                isinstance(release, dict)
+                and release.keys() == {"digest", "proof"}
+                and isinstance(release["digest"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", release["digest"])
+                and release["proof"]
+                == proof(release["digest"], manifest, (t["sha"] for i in items for t in i["tracks"])),
+                "方言听评数据版本摘要无效",
+            )
+            identity = dict(
+                release_digest=release["digest"], content_digest=hashlib.sha256(manifest).hexdigest()
+            )
+    fingerprint_parts = [task, items, components]
+    if identity:
+        fingerprint_parts.append(identity)
+        for name in ("dialect.js", "dialect-fields.js"):
+            fingerprint_parts.append(
+                hashlib.sha256(read_beneath(code, "static/" + name, 512 << 10)).hexdigest()
+            )
+    fingerprint = hashlib.sha256(encode(fingerprint_parts).encode()).hexdigest()
     return {
+        "identity": identity,
         "id": slug,
         "task": task,
         "components": components,
@@ -251,9 +296,64 @@ def install(app, *, runtime, code, connect, transaction, access, role, actor, bo
                 )
         return jsonify(projects=results)
 
+    def proficiency(db, key):
+        row = db.execute(
+            "SELECT native_proficiency FROM dialect_enrollment WHERE project=? AND version=? AND actor=?",
+            key,
+        ).fetchone()
+        return row[0] if row else None
+
+    @app.route("/api/projects/<slug>/enrollment", methods=["GET", "PUT"])
+    def enrollment(slug):
+        project = authorized(slug)
+        require(project["renderer"] == "dialect", "project_missing", "项目不支持此设置", 404)
+        version = project["version"]
+        key = slug, version, actor()
+        with closing(connect()) as db:
+            if request.method == "PUT":
+                require(role() == "annotator", "forbidden", "仅标注者需要登记", 403)
+                data = body()
+                require(data.get("version") == version, "version_changed", "实验版本已更新，请刷新页面", 409)
+                level = data.get("native_proficiency")
+                require(
+                    data.keys() == {"version", "native_proficiency", "headphones_confirmed"}
+                    and level in dialect.PROFICIENCIES
+                    and data["headphones_confirmed"] is True,
+                    "invalid_enrollment",
+                    "请确认方言背景和耳机佩戴情况",
+                )
+                # Every enrollment records an affirmative headphone check.
+                # Identical retries succeed, concurrent changes cannot replace the first choice.
+                with transaction(db):
+                    db.execute(
+                        """INSERT INTO dialect_enrollment VALUES(?,?,?,?,?)
+                           ON CONFLICT(project,version,actor) DO NOTHING""",
+                        (*key, level, now()),
+                    )
+                    require(
+                        proficiency(db, key) == level,
+                        "enrollment_conflict",
+                        "已登记其他背景，请刷新页面",
+                        409,
+                    )
+            else:
+                level = proficiency(db, key)
+        return jsonify(version=version, native_proficiency=level, headphones_confirmed=level is not None)
+
     def lookup(slug, number):
         project = authorized(slug)
         require(1 <= number <= len(project["items"]), "item_missing", "题目不存在", 404)
+        if project["renderer"] == "dialect" and role() == "annotator":
+            # Enrollment and completed answers are immutable for this project version.
+            key = slug, project["version"], actor()
+            with closing(connect()) as db:
+                require(proficiency(db, key), "enrollment_required", "请先确认方言背景与耳机", 403)
+                completed = db.execute(
+                    """SELECT count(*) FROM project_answers
+                       WHERE project=? AND version=? AND actor=? AND done=1 AND number>=1 AND number<?""",
+                    (*key, number),
+                ).fetchone()[0]
+                require(completed == number - 1, "prior_items_required", "请先完成之前的题目", 403)
         return project, present(project, number, actor())
 
     @app.get("/api/projects/<slug>/items/<int:number>/audio/<token>")
@@ -292,6 +392,7 @@ def install(app, *, runtime, code, connect, transaction, access, role, actor, bo
             for t in sources
         ]
         key = slug, version, actor(), number
+        study = project["renderer"] == "dialect"
 
         def view():
             done = state["index"] == len(steps)
@@ -300,7 +401,7 @@ def install(app, *, runtime, code, connect, transaction, access, role, actor, bo
                 for step in steps[: state["index"]]
                 for f in step["fields"]
             ]
-            return {
+            result = {
                 "id": str(number),
                 "number": number,
                 "count": len(project["items"]),
@@ -318,6 +419,14 @@ def install(app, *, runtime, code, connect, transaction, access, role, actor, bo
                 "locked": state["locked"],
                 "draft": state["draft"],
             }
+            if study:
+                result.update(
+                    target_text=item["target_text"],
+                    question_template=item["question_template"],
+                    listen_ms=state.get("listen_ms", 0),
+                    elapsed_ms=state.get("elapsed_ms", 0),
+                )
+            return result
 
         with closing(connect()) as db:
             if request.method == "PUT":
@@ -342,11 +451,20 @@ def install(app, *, runtime, code, connect, transaction, access, role, actor, bo
                         error="revision_conflict", message="其他窗口已保存修改，请重新载入", current=view()
                     ), 409
                 try:
-                    state = advance(steps, tracks, state, data)
+                    save = dialect.save if study else advance
+                    state = save(steps, tracks, state, data)
                 except ValueError as exc:
                     require(False, "invalid_answer", str(exc))
                 revision += 1
-                track_map = [{"id": t["token"], "source": t["id"], "role": t["role"]} for t in sources]
+                track_map = [
+                    {
+                        "id": t["token"],
+                        "source": t["id"],
+                        "role": t["role"],
+                        **({"sha256": t["sha"]} if study else {}),
+                    }
+                    for t in sources
+                ]
                 db.execute(
                     """INSERT INTO project_answers
                               (project,version,actor,number,item,reviewer,role,revision,state,track_map,done,updated_at)
@@ -390,8 +508,9 @@ def install(app, *, runtime, code, connect, transaction, access, role, actor, bo
         project = admin_project(slug)
         with closing(connect()) as db:
             rows = db.execute(
-                """SELECT item,number,reviewer,role,revision,state,track_map,done,updated_at
-                                 FROM project_answers WHERE project=? AND version=? ORDER BY actor,number""",
+                """SELECT item,number,reviewer,role,revision,state,track_map,done,updated_at,native_proficiency
+                     FROM project_answers LEFT JOIN dialect_enrollment USING (project,version,actor)
+                     WHERE project=? AND version=? ORDER BY actor,number""",
                 (slug, project["version"]),
             )
             answers = [
@@ -403,6 +522,11 @@ def install(app, *, runtime, code, connect, transaction, access, role, actor, bo
                 }
                 for r in rows
             ]
-        response = jsonify(project=slug, version=project["version"], answers=answers)
+        for answer in answers:
+            if project["renderer"] == "dialect":
+                answer["headphones_confirmed"] = answer["native_proficiency"] is not None
+            else:
+                answer.pop("native_proficiency")
+        response = jsonify(project=slug, version=project["version"], answers=answers, **project["identity"])
         response.headers["Content-Disposition"] = f'attachment; filename="{slug}-{project["version"]}.json"'
         return response
