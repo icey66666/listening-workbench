@@ -381,3 +381,48 @@ print(p['fingerprint'])
     )
     require(result.returncode == 0 and re.fullmatch("[0-9a-f]{64}", result.stdout.strip()))
     return result.stdout.strip()
+
+
+def stage_submission(cfg, rule, project, pr, head, trusted, previous, make_spec):
+    """Produce a private, unbound copy only. No approval, deployment, or Git writes.
+
+    Inputs except the inbox contents must come from the installed operator,
+    with the caller holding its author and deploy locks. The private staging
+    lock additionally serializes space checks across the entire write.
+    """
+    from ops.retention import staging, finish_copy
+
+    require(cfg["publish"]["projects"][project] == rule and rule["enabled"] is True)
+    with staging(cfg, rule["max_bytes"]) as (path, verify_lock):
+        data = freeze(
+            inbox=rule["inbox"],
+            owner_uid=rule["owner_uid"],
+            project=project,
+            pr=pr,
+            head=head,
+            destination=path / "data",
+            max_bytes=rule["max_bytes"],
+        )
+        require(data.get("replace_version") == previous)
+        # Only the private material uses the staging quota. The shallow Git
+        # checkout lives in a separate disposable directory.
+        with tempfile.TemporaryDirectory(prefix="wb-public-") as checkout:
+            pages = Path(checkout)
+            spec, tree = make_spec(pages, data)
+            require(spec["root"] == data["root"] and spec["version"] == data["version"])
+            require(re.fullmatch("[a-f0-9]{40}", tree))
+            require(re.fullmatch(str(pr) + r"-[0-9a-f]{40}-" + head + r"[.]json", spec.get("receipt", "")))
+            for key in ("codes", "roles", "listener_visible"):
+                require(key in rule and spec.get(key) == rule[key])
+            fingerprint = validate(trusted, pages, project, spec, data["count"])
+        destination = finish_copy(path, verify_lock)
+        spec.update(root=str(destination), expected_fingerprint=fingerprint)
+        return dict(
+            tree=tree,
+            spec=spec,
+            rule=rule,
+            count=data["count"],
+            digest=data["digest"],
+            fingerprint=fingerprint,
+            replace_version=previous,
+        )

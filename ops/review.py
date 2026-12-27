@@ -8,11 +8,13 @@ objects only. It never checks out a PR, runs its tests or installs dependencies.
 
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from audit import gate  # noqa: E402
+from ops import publishing, intake, retention
 from ops import fork_ci
 
 
@@ -168,9 +171,16 @@ def allowed(grants, project):
     return grants == ["*"] or (project is not None and project in grants)
 
 
+def self_service(cfg, project):
+    return project in cfg.get("publish", {}).get("projects", {})
+
+
 def data_mode(cfg, pr, project):
-    gate.need("publish" not in cfg, "This reviewer accepts only existing code-only grants")
-    return "legacy" if project else None
+    if self_service(cfg, project):
+        return "frozen"
+    if project:
+        return "legacy"
+    return None
 
 
 def attestation(record):
@@ -208,6 +218,9 @@ def review(cfg, pr, path, *, resume=None):
         mode = data_mode(cfg, pr, project)
         gate.need(record.get("data_mode", mode) == mode, "Grant changed")
         record["data_mode"] = mode
+        if record["data_mode"] == "frozen":
+            gate.need(cfg["auto_merge"], "Private submission requires automatic merge")
+            record["waiting_for_pack"] = True
         lenses = ("primary", "secondary")
         inputs = {"pr": str(number), "base": base, "head": head, "mode": "local"}
         if record["data_mode"]:
@@ -355,6 +368,35 @@ def data_status(repo, path, record, state, message):
         save(path, record)
 
 
+def ready(cfg, record, path):
+    repo = cfg["repo"]
+    try:
+        rule = publishing.authorized(cfg, record["project"], record["uid"])
+        if "publication" not in record:
+            record["publication"] = publishing.prepare(cfg, record, gate.git)
+            record.pop("waiting_for_pack", None)
+            save(path, record)
+        publishing.check(record["publication"]["rule"] == rule)
+        publishing.recheck(cfg, record)
+    except intake.MissingRequest:
+        data_status(repo, path, record, "pending", "Waiting for the private application for this PR and HEAD")
+        return False
+    except Exception as exc:
+        if record.get("data_status") == attestation(record):
+            record["withdraw"] = True
+            save(path, record)
+            expired(path, record, revoked=True)
+            return False
+        record["data_error"] = type(exc).__name__
+        save(path, record)
+        data_status(
+            repo, path, record, "failure", "Check private application, permissions, version and audio"
+        )
+        return False
+    record.pop("data_error", None)
+    return True
+
+
 def approved(reports, count, base, head):
     try:
         return (
@@ -363,6 +405,16 @@ def approved(reports, count, base, head):
             and all(gate.report(json.dumps(item), base, head)["decision"] == "pass" for item in reports)
         )
     except (ValueError, TypeError):
+        return False
+
+
+def deployed(cfg, base):
+    current = cfg["state"].parent / "current"
+    if os.path.lexists(current.parent / "switch-from") or (current.parent / "paused").exists():
+        return False
+    try:
+        return current.is_symlink() and current.is_dir() and current.resolve(strict=True).name == base
+    except (OSError, RuntimeError):
         return False
 
 
@@ -445,15 +497,112 @@ def expired(path, record, revoked=False):
     return True
 
 
+def interrupted(record):
+    return (
+        record.get("data_mode") == "frozen"
+        and record["stage"] in ("merge-in-flight", "merge-refused")
+        and re.fullmatch("[0-9a-f]{32}", record.get("merge_id", "")) is not None
+    )
+
+
 def awaiting_merge(record):
-    return record["stage"] == "pending-checks"
+    return record["stage"] == "pending-checks" or (interrupted(record) and "observed_sha" not in record)
+
+
+def recover(cfg, path, record):
+    """Only a server-confirmed squash from this persisted request can supply a lost receipt."""
+    repo, number, base, head = record["repo"], record["pr"], record["base"], record["head"]
+    gate.validate_refs(number, base, head)
+    proof = record["publication"]
+    uid, project = record["uid"], record["project"]
+    publishing.check(
+        repo == cfg["repo"]
+        and path.name == f"{number}-{base}-{head}.json" == proof["spec"]["receipt"]
+        and not record.get("withdraw")
+        and record.get("data_attempt") is True
+        and record.get("data_status") == attestation(record)
+        and approved(record["reports"], 2, base, head)
+        and proof["rule"] == publishing.authorized(cfg, project, uid)
+    )
+    pr = api(repo, f"/pulls/{number}")
+    if pr["state"] != "closed" or pr["merged"] is not True:
+        return
+    sha = pr["merge_commit_sha"]
+    publishing.check(
+        pr["number"] == number
+        and pr["base"]["repo"]["full_name"] == repo
+        and pr["base"]["ref"] == "main"
+        and pr["head"]["sha"] == head
+        and str(pr["user"]["id"]) == uid
+        and pr["merged_by"]["login"] == repo.split("/")[0]
+        and gate.SHA.fullmatch(sha)
+        and record.get("observed_sha", sha) == sha
+    )
+    # GitHub timestamps have second precision. The unique trailer ties the
+    # second containing the PUT to this request, including across reboots.
+    merged = datetime.strptime(pr["merged_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    start = record["merge_started"]
+    publishing.check(int(start) <= merged and max(start, merged) <= time.time())
+    receipt = dict(record, stage="merged", merge_confirmed=max(start, merged), merge_sha=sha)
+    publishing.confirmed(receipt)
+    commit = api(repo, f"/git/commits/{sha}")
+    publishing.check(
+        commit["sha"] == sha
+        and [p["sha"] for p in commit["parents"]] == [base]
+        and gate.SHA.fullmatch(proof["tree"])
+        and commit["tree"]["sha"] == proof["tree"]
+        and f"Workbench-Request: {record['merge_id']}" in commit["message"].splitlines()
+    )
+    publishing.recheck(cfg, receipt)
+    receipt.update(recovered_at=time.time(), merged_at=pr["merged_at"], merged_by=pr["merged_by"]["login"])
+    save(path, receipt)
+
+
+def reconcile(cfg):
+    # Closed PRs disappear from open_pulls. Only the deployed base can
+    # have an outstanding publication, since merges and deployment serialize.
+    current = cfg["state"].parent / "current"
+    if not (cfg["auto_merge"] and cfg.get("publish") and current.is_symlink()):
+        return
+    base = current.resolve().name
+    if not gate.SHA.fullmatch(base):
+        return
+    for path in cfg["state"].glob(f"*-{base}-*.json"):
+        if not retention.RECORD.fullmatch(path.name):
+            continue
+        try:
+            record = retention.config(path)
+            if not interrupted(record):
+                continue
+            with (cfg["state"].parent / "deploy.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                recover(cfg, path, record)
+        except BlockingIOError:
+            return
+        except Exception as exc:
+            print(
+                f"PR-{path.name.split('-')[0]}: merge receipt deferred ({type(exc).__name__})",
+                file=sys.stderr,
+            )
 
 
 def try_merge(cfg, pr, path, record):
+    if not self_service(cfg, record.get("project")):
+        return merge_locked(cfg, pr, path, record)
+    with (cfg["state"].parent / "deploy.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        return merge_locked(cfg, pr, path, record)
+
+
+def merge_locked(cfg, pr, path, record):
     repo = cfg["repo"]
     number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     uid = str(pr["user"]["id"])
     mode = data_mode(cfg, pr, record.get("project"))
+    managed = mode == "frozen"
     reviews = 2
     proof = None
     if not (
@@ -472,6 +621,8 @@ def try_merge(cfg, pr, path, record):
         return
     fresh = current(repo, pr)
     if mode:
+        if managed and not deployed(cfg, base):
+            return
         if rid := fork_ci.approve(cfg, fresh, record, api):
             record["fork_ci"] = rid
             save(path, record)
@@ -481,6 +632,11 @@ def try_merge(cfg, pr, path, record):
         if not verified(
             repo, fresh, reviews=reviews, retry_data=bool(record.get("data_attempt")), intake_only=True
         ):
+            return
+        if managed:
+            if not ready(cfg, record, path):
+                return
+        elif "publication" in record:
             return
         # Explicit legacy grants attest to a code-only change. They never
         # authorize reading or installing an external data package.
@@ -532,6 +688,8 @@ def try_merge(cfg, pr, path, record):
     latest = current(repo, pr)
     if latest["mergeable_state"] != "clean" or latest["mergeable"] is not True:
         return
+    if managed and not deployed(cfg, base):
+        return
     if data_mode(cfg, latest, record["project"]) != mode:
         return
     if mode:
@@ -543,6 +701,11 @@ def try_merge(cfg, pr, path, record):
         return
     # Require a protected, up-to-date base. GitHub also checks head at merge time.
     payload = {"sha": head, "merge_method": "squash"}
+    if managed:
+        # Retrying the exact same open PR rechecks all gates and reuses
+        # the original request ID in case GitHub is still processing it.
+        record.setdefault("merge_id", secrets.token_hex(16))
+        payload["commit_message"] = f"Workbench-Request: {record['merge_id']}"
     record["stage"] = "merge-in-flight"
     record.setdefault("merge_started", time.time())
     save(path, record)
@@ -558,6 +721,8 @@ def try_merge(cfg, pr, path, record):
         record.update(stage="merged", merge_confirmed=confirmed_at, merge_sha=result["sha"])
     else:
         record["stage"] = "merge-refused"
+        if managed and result.get("merged") is True and gate.SHA.fullmatch(result.get("sha") or ""):
+            record["observed_sha"] = result["sha"]
     save(path, record)
 
 
@@ -576,6 +741,7 @@ def retryable(record):
 
 
 def run_once(cfg):
+    reconcile(cfg)
     repo = cfg["repo"]
     pending = []
     first = None
@@ -599,6 +765,10 @@ def run_once(cfg):
                 or not allowed(grants, project)
                 or record["data_mode"] != data_mode(cfg, pr, project)
             )
+            if "publication" in record:
+                revoked |= record["publication"]["rule"] != cfg.get("publish", {}).get("projects", {}).get(
+                    project
+                )
             try:
                 if expired(path, record, revoked):
                     continue

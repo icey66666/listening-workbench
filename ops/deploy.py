@@ -17,12 +17,18 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 
 OPS = Path(__file__).resolve().parent
+if not __package__:
+    sys.path.insert(0, str(OPS.parent))
+
+from ops import publishing, retention
+
 SHA = re.compile(r"[a-f0-9]{40}")
 ASSET = re.compile(r"evaluations/[a-z0-9][a-z0-9_-]{0,79}/(task\.json|page\.html|style\.css|page\.js)")
 DOC = re.compile(r"(?:docs/[a-zA-Z0-9_-]+|README|CONTRIBUTING)\.md")
@@ -123,11 +129,23 @@ def release_for(cfg, approval):
     bindings = state / "bindings"
     bindings.mkdir(mode=0o700, exist_ok=True)
     frozen = bindings / (sha + ".json")
-    if sha != current:
+    # The deploy lock serializes all writers. Never regenerate an existing SHA's mapping.
+    if os.path.lexists(frozen):
+        require(frozen.is_file() and not frozen.is_symlink(), "Invalid frozen release")
+    elif sha != current:
         active = Path(cfg["runtime"]) / "projects.json"
         temp = frozen.with_suffix(".tmp")
-        temp.write_bytes(active.read_bytes() if active.exists() else b"{}")
+        private_review = state / "review.json"
+        has_grants = private_review.exists() and "publish" in publishing.load(private_review)
+        require(cfg.get("publisher", False) is has_grants, "Inconsistent publication configuration")
+        if has_grants:
+            mapping = publishing.compose(cfg, git, current, sha, target)
+            temp.write_text(json.dumps(mapping, ensure_ascii=False) + "\n", encoding="utf-8")
+        else:
+            temp.write_bytes(active.read_bytes() if active.exists() else b"{}")
+        require(not os.path.lexists(frozen), "Concurrent release binding")
         temp.replace(frozen)
+        cfg["_fresh_binding"] = str(frozen)
     return target
 
 
@@ -197,8 +215,10 @@ def rehearse(config, cfg, release):
             if (runtime / name).is_file():
                 shutil.copyfile(runtime / name, temp / name)
         frozen = Path(cfg["state"]) / "bindings" / (release.name + ".json")
+        effective = None
         if frozen.exists():
-            shutil.copyfile(frozen, temp / "projects.json")
+            effective = publishing.restricted(cfg, publishing.load(frozen), release=release.name)
+            (temp / "projects.json").write_text(json.dumps(effective), encoding="utf-8")
         if release.name == "legacy":
             (temp / "projects.json").unlink(missing_ok=True)
         credentials = json.loads((runtime / "credentials.json").read_text())
@@ -264,6 +284,7 @@ def rehearse(config, cfg, release):
                 )
                 require(all(after.get(k, -1) >= n for k, n in before.items()), "Data lost in rehearsal")
                 print("Staging passed", sorted(seen), sorted(regions), len(projects), after, flush=True)
+                return effective
             finally:
                 proc.terminate()
                 try:
@@ -282,26 +303,66 @@ def switch(link, release):
     tmp.replace(link)
 
 
-def deploy(cfg, release):
+def restore_interrupted(cfg):
+    """A power loss or SIGKILL can interrupt a switch even after current moved."""
+    state = Path(cfg["state"])
+    pending = state / "switch-from"
+    if not os.path.lexists(pending):
+        return
+    previous = pending.resolve(strict=True)
+    switch(state / "current", previous)
+    run("systemctl", "--user", "restart", cfg["unit"])
+    healthy(cfg["port"], previous.name)
+    pending.unlink()
+
+
+def deploy(cfg, release, *, rollback=False, rehearsed=None):
+    managed = publishing.configured(cfg)
     state = Path(cfg["state"])
     link = state / "current"
     previous = link.resolve(strict=True)
+    if managed:
+        # Refuse to switch away from a running process if its frozen mapping
+        # cannot be loaded by the trusted launcher during recovery.
+        if previous != release:
+            publishing.check_snapshot(cfg, previous)
+        if release.name != "legacy":
+            active = publishing.check_snapshot(cfg, release, activating=not rollback)
+            require(active == rehearsed, "Project permissions changed after rehearsal")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    snapshot(Path(cfg["runtime"]), Path(cfg["backup_dir"]) / (stamp + ".sqlite3"))
-    if previous == release:
+    runtime = Path(cfg["runtime"])
+    snapshot(runtime, Path(cfg["backup_dir"]) / (stamp + ".sqlite3"))
+    if previous == release and not managed:
         healthy(cfg["port"], release.name)
         return
-    switch(link, release)
+    pending = state / "switch-from"
+    require(not os.path.lexists(pending), "Unfinished deployment")
+    switch(pending, previous)
     try:
+        if previous != release:
+            switch(link, release)
         run("systemctl", "--user", "restart", cfg["unit"])
         healthy(cfg["port"], release.name)
+        if managed and release.name != "legacy":
+            require(publishing.check_snapshot(cfg, release) == active, "Permissions changed during restart")
+            for slug, spec in active.items():
+                if "receipt" in spec:
+                    publishing.check_version(
+                        runtime, slug, spec["version"], replay=spec["expected_fingerprint"], required=True
+                    )
+            retention.mark_activated(
+                state, release.name, {k: s["root"] for k, s in active.items() if "receipt" in s}
+            )
+        if previous != release:
+            switch(state / "previous", previous)
+        pending.unlink()
     except BaseException:
-        (state / "paused").touch()
-        switch(link, previous)
-        run("systemctl", "--user", "restart", cfg["unit"])
-        healthy(cfg["port"], previous.name)
+        try:
+            (state / "paused").touch()
+        finally:
+            # Even a failure to record the pause must not strand the old service.
+            restore_interrupted(cfg)
         raise
-    switch(state / "previous", previous)
     print("Serving", release.name, flush=True)
 
 
@@ -319,6 +380,11 @@ def main():
     state = Path(cfg["state"])
     with (state / "deploy.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cfg = json.loads(config.read_text())
+        require(Path(cfg["state"]) == state, "Deployment configuration changed")
+        cfg.pop("_fresh_binding", None)
+        if not args.stage_only:
+            restore_interrupted(cfg)
         if args.rollback:
             (state / "paused").touch()
             release = (state / "previous").resolve(strict=True)
@@ -330,9 +396,19 @@ def main():
         else:
             release = release_for(cfg, args.approve_core)
         if release:
-            rehearse(config, cfg, release)
+            try:
+                rehearsed = rehearse(config, cfg, release)
+            except BaseException:
+                # Only a new, never-activated binding can be set aside for a corrected retry.
+                fresh = state / "bindings" / (release.name + ".json")
+                if (
+                    cfg.pop("_fresh_binding", None) == str(fresh)
+                    and (state / "current").resolve(strict=True) != release
+                ):
+                    fresh.rename(fresh.with_suffix(".failed-" + secrets.token_hex(12)))
+                raise
             if not args.stage_only:
-                deploy(cfg, release)
+                deploy(cfg, release, rollback=args.rollback, rehearsed=rehearsed)
 
 
 if __name__ == "__main__":
