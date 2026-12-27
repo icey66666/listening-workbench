@@ -1,0 +1,36 @@
+{
+  "title": "情绪听辨 · 青卷",
+  "description": "只答分配给你的那一卷。两段话内容相同，请完整听完后比较。可以反复播放，切勿按音量大小判断情绪。",
+  "renderer": "custom",
+  "shuffle": true,
+  "steps": [
+    {
+      "listen": ["candidate"],
+      "fields": [
+        {
+          "id": "clarity",
+          "label": "两段录音都能听清吗？",
+          "kind": "choice",
+          "options": ["都能听清", "有听不清的片段"]
+        }
+      ]
+    },
+    {
+      "listen": [],
+      "fields": [
+        {
+          "id": "stronger",
+          "label": "哪一段的「{{private:愤怒|恐惧|厌恶|开心|悲伤|惊讶}}」情绪更强烈？",
+          "kind": "pick",
+          "tie": true
+        },
+        {
+          "id": "relation",
+          "label": "比较结果",
+          "kind": "choice",
+          "options": ["有强弱", "差不多", "均未表现"]
+        }
+      ]
+    }
+  ]
+}
