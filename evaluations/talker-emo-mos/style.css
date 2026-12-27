@@ -1,0 +1,146 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  color: #162e38;
+  font:
+    15px/1.55 system-ui,
+    'Microsoft YaHei',
+    sans-serif;
+}
+main {
+  padding: 2px 3px 5px;
+}
+header {
+  display: flex;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  color: #00685b;
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+#status {
+  font-size: 12px;
+  color: #536778;
+}
+fieldset {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  margin: 0 0 18px;
+}
+fieldset:last-child {
+  margin-bottom: 2px;
+}
+legend {
+  font-weight: 680;
+  padding: 0;
+  font-size: 16px;
+}
+p {
+  font-size: 13px;
+  color: #526775;
+  margin: 3px 0 8px;
+}
+.row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+  margin: 8px 0 3px;
+}
+.choices {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.dual {
+  grid-template-columns: 1fr 1fr;
+}
+label {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  cursor: pointer;
+}
+label input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+label span {
+  width: 100%;
+  text-align: center;
+  padding: 10px 2px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: #f8fafb;
+  border: 1px solid #c7d4dc;
+  border-radius: 10px;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 1.45;
+}
+label b {
+  font-size: 18px;
+  line-height: 1.2;
+  margin-bottom: 4px;
+  font-variant-numeric: tabular-nums;
+}
+label input:checked + span {
+  color: #fff;
+  background: #076758;
+  border-color: #076758;
+  box-shadow: 0 2px 4px #00685b22;
+}
+input:focus-visible + span,
+textarea:focus-visible {
+  outline: 3px solid #3e93d7;
+  outline-offset: 2px;
+}
+input:enabled + span:hover {
+  border-color: #087361;
+}
+fieldset:disabled span {
+  color: #657786;
+  background: #f4f6f7;
+  cursor: default;
+}
+blockquote {
+  margin: 6px 0 12px;
+  padding: 12px 14px;
+  border-left: 3px solid #178672;
+  background: #eff8f6;
+  border-radius: 0 8px 8px 0;
+  font-size: 17px;
+  overflow-wrap: anywhere;
+}
+textarea {
+  display: block;
+  width: 100%;
+  font: inherit;
+  border-radius: 8px;
+  border: 1px solid #b7cbd2;
+  padding: 9px 10px;
+  resize: vertical;
+  margin-top: 8px;
+}
+@media (max-width: 480px) {
+  .choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .row {
+    gap: 5px;
+  }
+  label span {
+    font-size: 12px;
+  }
+  legend {
+    font-size: 15px;
+  }
+  label b {
+    font-size: 16px;
+  }
+}

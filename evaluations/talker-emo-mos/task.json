@@ -1,0 +1,63 @@
+{
+  "title": "语音听测 · 综合评分",
+  "description": "戴上耳机，在安静处作答。先只听评测音频，确认第一步后再播放参考音。前一步提交后无法修改，每 30 题建议休息一次。",
+  "renderer": "custom",
+  "shuffle": true,
+  "steps": [
+    {
+      "listen": ["target"],
+      "fields": [
+        {
+          "id": "naturalness",
+          "kind": "scale",
+          "label": "这段话听起来有多自然？",
+          "min": 1,
+          "max": 5
+        },
+        {
+          "id": "emotion",
+          "kind": "choice",
+          "label": "最明显的情绪是什么？",
+          "options": ["愤怒", "恐惧", "厌恶", "开心", "悲伤", "惊讶", "中性", "其他或不确定"]
+        },
+        {
+          "id": "intensity",
+          "kind": "scale",
+          "label": "你感受到的情绪有多强？",
+          "min": 1,
+          "max": 5
+        }
+      ]
+    },
+    {
+      "listen": ["reference"],
+      "fields": [
+        {
+          "id": "similarity",
+          "kind": "scale",
+          "label": "两段声音像是同一个人说的吗？",
+          "min": 1,
+          "max": 5
+        }
+      ]
+    },
+    {
+      "listen": [],
+      "fields": [
+        {
+          "id": "pronunciation",
+          "label": "读音和用字有错误吗？",
+          "kind": "choice",
+          "options": ["无错误", "有错误"]
+        },
+        {
+          "id": "note",
+          "kind": "text",
+          "label": "错在哪里？（选填）",
+          "optional": true,
+          "limit": 160
+        }
+      ]
+    }
+  ]
+}
