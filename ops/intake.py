@@ -18,6 +18,8 @@ import stat
 import struct
 import tempfile
 import wave
+import subprocess
+import sys
 
 LIMIT = 64 << 20
 FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -191,7 +193,7 @@ def check_layout(data):
 
 
 def write_copy(path, data):
-    with path.open("xb") as stream:
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
         require(stream.write(data) == len(data))
         stream.flush()
         # Linux reports asynchronous write errors on the original description.
@@ -201,6 +203,7 @@ def write_copy(path, data):
 def copy_set(fd, uid, target, obj, budget):
     data = read(fd, "manifest.jsonl", uid, min(LIMIT, budget))
     write_copy(target / "manifest.jsonl", data)
+    require(b"\r" not in data.replace(b"\r\n", b"\n"))
     digest = hashlib.sha256(data)
     available = budget - len(data)
     folders_used, questions = set(), set()
@@ -237,7 +240,10 @@ def copy_set(fd, uid, target, obj, budget):
                     require(8000 <= stream.getframerate() <= 192000 and 0 < 2 * channels * n <= len(wav))
                     require(len(stream.readframes(n)) == 2 * n * channels)
                 output = target / path
-                output.parent.mkdir(parents=True, exist_ok=True)
+                directory_path = target
+                for part in folders:
+                    directory_path /= part
+                    directory_path.mkdir(mode=0o700, exist_ok=True)
                 write_copy(output, wav)
                 available -= len(wav)
                 seen[path] = hashlib.sha256(wav).hexdigest(), len(wav)
@@ -348,3 +354,30 @@ def freeze(*, inbox, owner_uid, project, pr, head, destination, max_bytes):
         if committed:
             raise UnconfirmedCopy("Unconfirmed private copy. Verify offline before retry.") from None
         raise IntakeError("Unreadable or malformed private application") from None
+
+
+def validate(trusted, pages, slug, spec, count):
+    # Only the site's trusted loader is on the isolated import path. The
+    # candidate data and public task are read as files, never imported.
+    script = """
+import json, sys, resource
+from pathlib import Path
+resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
+resource.setrlimit(resource.RLIMIT_CPU, (120, 120))
+sys.path.insert(0, sys.argv[1])
+from core.private_steps import load_submission
+p = load_submission(Path(sys.argv[2]), sys.argv[3], json.load(sys.stdin))
+if len(p['items']) != int(sys.argv[4]):
+    sys.exit(2)
+print(p['fingerprint'])
+"""
+    result = subprocess.run(
+        [sys.executable, "-IB", "-c", script, trusted, pages, slug, str(count)],
+        input=json.dumps(spec),
+        capture_output=True,
+        text=True,
+        timeout=240,
+        env={},
+    )
+    require(result.returncode == 0 and re.fullmatch("[0-9a-f]{64}", result.stdout.strip()))
+    return result.stdout.strip()
