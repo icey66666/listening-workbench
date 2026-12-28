@@ -9,9 +9,9 @@ const help = {
   emotion: '按声音给你的第一印象选一项。',
   intensity: '评价刚才听到的情绪。低沉、轻声也可能表达很强的情感。',
   similarity: '现在请听参考音，再对照评测音频。忽略说话内容、语速和情绪的变化。',
-  pronunciation: '留意错读、漏字、多字、重复和吞字。只评发音，不评语气。',
+  pronunciation: '请按听感判断错读、吞字或异常重复。没听出明确错误就选“无错误”，不必猜原句。',
 };
-const phases = { naturalness: '01　初听感受', similarity: '02　说话人对照', pronunciation: '03　发音核对' };
+const phases = { naturalness: '01　初听感受', similarity: '02　说话人对照', pronunciation: '03　发音听辨' };
 let draft = {},
   built = false,
   fields = [];
@@ -37,7 +37,7 @@ function draw(view) {
       input.name = name;
       input.maxLength = field.limit;
       input.setAttribute('aria-label', prompt);
-      input.placeholder = '例如，第一个词少读了一个字';
+      input.placeholder = '例如，开头有个音重复了两次';
       input.oninput = () => {
         draft[name] = input.value;
         workbench.saveDraft({ ...draft });

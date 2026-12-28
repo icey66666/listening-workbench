@@ -46,14 +46,14 @@
       "fields": [
         {
           "id": "pronunciation",
-          "label": "读音和用字有错误吗？",
+          "label": "你听到明显的发音错误了吗？",
           "kind": "choice",
           "options": ["无错误", "有错误"]
         },
         {
           "id": "note",
           "kind": "text",
-          "label": "错在哪里？（选填）",
+          "label": "你听到哪一处有问题？（选填）",
           "optional": true,
           "limit": 160
         }
