@@ -26,7 +26,10 @@ function draw(view) {
     radio.type = 'radio';
     radio.name = 'comparison';
     radio.value = String(i);
-    radio.onchange = () => workbench.saveDraft({ ...answer });
+    radio.onchange = () => {
+      #status.textContent = '已选择，可确认';
+      workbench.saveDraft({ ...answer });
+    };
     span.textContent = label;
     wrap.append(radio, span);
     $('.row').append(wrap);
@@ -37,5 +40,5 @@ workbench.onView((view) => {
   $('fieldset').disabled = !view.ready;
   const selected = options.findIndex(([, ans]) => Object.entries(ans).every(([k, v]) => view.draft[k] === v));
   document.querySelectorAll('input').forEach((radio, i) => (radio.checked = i === selected));
-  $('#status').textContent = !view.ready ? '请完整听完两段' : selected < 0 ? '请选择一项' : '已选择，可确认';
+  $('#status').textContent = !view.ready ? '请查看上方播放或保存提示' : selected < 0 ? '请选择一项' : '已选择，可确认';
 });
